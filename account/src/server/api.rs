@@ -6,13 +6,18 @@
 //!
 //! 通信协议可用 HTTP/2（axum-server TLS）或 HTTP/3（QUIC，见 bin 的
 //! `--http-version`）；两种协议共用同一套 handler。
+//!
+//! 令牌层（见 [`crate::server::auth`]）：除 `PUT /api/token` 外的所有接口
+//! 都必须带 `x-auth-token` 头，否则返回 401 `token_invalid`；
+//! 校验通过时令牌自动滑动续期。
 
+use crate::server::auth::{self, TOKEN_HEADER, TokenStore};
 use crate::server::db;
 use crate::server::db::month;
 use crate::server::models::{
     Counterparty, CounterpartyMonthlyQuery, CounterpartySubmit, Currency, CurrencySubmit,
     DeleteRequest, GroupSubmit, Money, MonthQuery, ObjectStatsQuery, RangeQuery, Record,
-    RecordSubmit, RenameRequest,
+    RecordSubmit, RecordUpdate, RenameRequest,
 };
 use anyhow::Result as AnyhowResult;
 use axum::{
@@ -29,8 +34,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// API 当前版本（v2：新增重命名与对象月度明细接口）
-pub const API_VERSION: i64 = 2;
+/// API 当前版本（v3：新增令牌层与记录编辑接口）
+pub const API_VERSION: i64 = 3;
 
 /// 协议无关的服务器关闭句柄。
 ///
@@ -85,6 +90,8 @@ pub struct AppState {
     pub conn: Arc<Mutex<Connection>>,
     /// 服务器关闭句柄：`POST /api/close` 触发优雅关闭
     pub shutdown: Shutdown,
+    /// 单客户端令牌：只与持正确令牌的客户端通信
+    pub tokens: TokenStore,
 }
 
 /// 统一错误响应
@@ -111,6 +118,9 @@ fn ok_json<T: serde::Serialize>(value: T) -> Response {
 }
 
 /// 构建路由
+///
+/// 除 `PUT /api/token` 外全部接口都要经过令牌中间件，
+/// 中间件在 [`require_token`] 里做「正确性判断 + 滑动续期」。
 pub fn router(state: AppState) -> Router {
     use tower_http::cors::CorsLayer;
 
@@ -123,7 +133,7 @@ pub fn router(state: AppState) -> Router {
         ])
         .allow_headers(tower_http::cors::Any);
 
-    Router::new()
+    let protected = Router::new()
         // 基础接口
         .route("/api/live", put(live))
         .route("/api/help", put(help))
@@ -137,6 +147,7 @@ pub fn router(state: AppState) -> Router {
         // 改（POST）
         .route("/api/currencies/rename", post(rename_currency))
         .route("/api/counterparties/rename", post(rename_counterparty))
+        .route("/api/records/update", post(update_record))
         // 删（POST）
         .route("/api/currencies/delete", post(delete_currency))
         .route("/api/counterparties/delete", post(delete_counterparty))
@@ -155,8 +166,64 @@ pub fn router(state: AppState) -> Router {
         .route("/api/records/object", put(object_records))
         .route("/api/counterparties", put(list_counterparties))
         .route("/api/currencies", put(list_currencies))
-        .layer(cors)
-        .with_state(state)
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_token,
+        ));
+
+    // 申请令牌必须免鉴权，否则客户端永远拿不到第一枚令牌
+    let public = Router::new().route("/api/token", put(acquire_token));
+
+    public.merge(protected).layer(cors).with_state(state)
+}
+
+/// 令牌中间件：校验 `x-auth-token`，通过时滑动续期。
+///
+/// 缺失 / 错误 / 过期一律返回 401 `token_invalid`——对客户端来说都意味着
+/// 「重新申请令牌」，不需要区分（过期与错误处理动作一致）。
+async fn require_token(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let token = req
+        .headers()
+        .get(TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or_default();
+    if state.tokens.validate(token) {
+        return next.run(req).await;
+    }
+    log::warn!("拒绝未授权请求: {}", req.uri().path());
+    let err = auth::TokenError::Missing;
+    coded_error(StatusCode::UNAUTHORIZED, err.message(), err.code())
+}
+
+/// 带机器可读错误码的响应（前端据此决定是否重新申请令牌）。
+fn coded_error(status: StatusCode, message: &str, code: &str) -> Response {
+    let body = json!({ "error": message, "code": code });
+    (status, Json(body)).into_response()
+}
+
+/// PUT /api/token — 申请令牌（唯一免令牌接口）
+///
+/// - 没有未过期令牌：签发新的并返回 `{ token, expires_in }`；
+/// - 已有未过期令牌：409 `token_taken`（防止第二个客户端抢占）。
+async fn acquire_token(State(state): State<AppState>) -> Response {
+    match state.tokens.issue() {
+        Ok(token) => {
+            log::info!("签发客户端令牌（有效期 {}s）", auth::TOKEN_TTL.as_secs());
+            ok_json(json!({
+                "token": token,
+                "expires_in": auth::TOKEN_TTL.as_secs(),
+            }))
+        }
+        Err(err) => {
+            log::warn!("拒绝令牌申请: {}", err.message());
+            coded_error(StatusCode::CONFLICT, err.message(), err.code())
+        }
+    }
 }
 
 /// 提供统一的连接访问
@@ -179,6 +246,11 @@ async fn help() -> Response {
     ok_json(json!({
         "api": "非 RESTful：PUT 读，POST 其余",
         "http": "HTTP/2 或 HTTP/3（由 account_server --http-version 选择）",
+        "auth": {
+            "PUT /api/token": "申请令牌（唯一免令牌接口；已有客户端连接时返回 409 token_taken）",
+            "header": "其余所有接口都需带 x-auth-token 头，失效返回 401 token_invalid",
+            "ttl": "令牌 330 秒（5.5 分钟）失效，每次有效访问自动续期"
+        },
         "base": {
             "PUT /api/live": "存活检查",
             "PUT /api/help": "接口定义",
@@ -195,7 +267,8 @@ async fn help() -> Response {
         },
         "update": {
             "POST /api/currencies/rename": "重命名货币",
-            "POST /api/counterparties/rename": "重命名交易对象"
+            "POST /api/counterparties/rename": "重命名交易对象",
+            "POST /api/records/update": "编辑单条记录（可切换预授权）"
         },
         "delete": {
             "POST /api/currencies/delete": "删除货币（须未被引用）",
@@ -363,6 +436,25 @@ async fn add_record(
     Ok(ok_json(json!({ "id": id, "group_id": group_id })))
 }
 
+/// POST /api/records/update — 编辑一条记录
+///
+/// 请求体为 [`RecordUpdate`]：`traded_at` 是**编辑前**的交易时间（定位月表），
+/// `record` 是新内容；跨月编辑会让记录换个 ID（各月表自增独立）。
+async fn update_record(
+    State(state): State<AppState>,
+    Json(req): Json<RecordUpdate>,
+) -> Result<Response, ApiError> {
+    let mut c = conn(&state)?;
+    let month = month::month_of(&req.traded_at).to_string();
+    match month::update_record(&mut c, &month, req.id, &req.record)? {
+        Some(id) => {
+            log::info!("编辑记录: id={id}, month={month}");
+            Ok(ok_json(json!({ "updated": true, "id": id })))
+        }
+        None => Err(ApiError(StatusCode::NOT_FOUND, "记录不存在".into())),
+    }
+}
+
 // ---------- 删 ----------
 
 /// POST /api/currencies/delete — 删除货币
@@ -519,7 +611,11 @@ async fn month_stats(
 /// PUT /api/stats/objects — 按指定一个/多个交易对象统计月范围收支
 ///
 /// 返回结构：{ month, objects: [{ id, name, direction, currency, amount }] }
-/// direction 为 `income`（收入）/ `expense`（支出）/ `balance`（当前余额）。
+/// direction 为 `income`（收入）/ `expense`（支出）/ `balance`（当前余额）/
+/// `balance_excluding_preauth`（不含预授权记录的余额）。
+///
+/// 两个余额都基于同一个 `counterparties.balance`（已包含预授权记录），
+/// 后者再减去该对象所有预授权记录的净影响（见 `month::preauth_delta`）。
 async fn object_stats(
     State(state): State<AppState>,
     Json(req): Json<ObjectStatsQuery>,
@@ -532,10 +628,10 @@ async fn object_stats(
     }
     let c = conn(&state)?;
     let data = month::compute_object_stats(&c, &req)?;
-    // 所选对象当前余额：id → (名称, 货币名, 余额)
+    // 所选对象当前余额：id → (名称, 货币名, 余额, 预授权净影响)
     let cps = db::list_counterparties(&c)?;
     let currencies = db::list_currencies(&c)?;
-    let mut balances: std::collections::HashMap<i64, (String, String, Money)> =
+    let mut balances: std::collections::HashMap<i64, (String, String, Money, Money)> =
         std::collections::HashMap::new();
     for x in &cps {
         if !req.counterparty_ids.contains(&x.id) {
@@ -546,7 +642,8 @@ async fn object_stats(
             .find(|c| c.id == x.currency_id)
             .map(|c| c.name.clone())
             .unwrap_or_else(|| format!("id={}", x.currency_id));
-        balances.insert(x.id, (x.name.clone(), cur, x.balance));
+        let preauth = month::preauth_delta(&c, x.id)?;
+        balances.insert(x.id, (x.name.clone(), cur, x.balance, preauth));
     }
     let out: Vec<serde_json::Value> = data
         .into_iter()
@@ -564,14 +661,22 @@ async fn object_stats(
                     })
                 })
                 .collect();
-            // 每个选中对象附加一行当前余额
-            for (id, (name, cur, bal)) in &balances {
+            // 每个选中对象附加两行余额：含预授权 / 不含预授权
+            for (id, (name, cur, bal, preauth)) in &balances {
                 objects.push(json!({
                     "id": id,
                     "name": name,
                     "direction": "balance",
                     "currency": cur,
                     "amount": bal,
+                }));
+                let excluded = bal.checked_sub(*preauth).unwrap_or(*bal);
+                objects.push(json!({
+                    "id": id,
+                    "name": name,
+                    "direction": "balance_excluding_preauth",
+                    "currency": cur,
+                    "amount": excluded,
                 }));
             }
             json!({ "month": month, "objects": objects })
@@ -608,6 +713,7 @@ async fn query_records(state: &AppState, query: &RangeQuery) -> Result<Response,
                 "currency_id": r.currency_id,
                 "remark": r.remark,
                 "traded_at": r.traded_at,
+                "preauth": r.preauth,
             })
         })
         .collect();

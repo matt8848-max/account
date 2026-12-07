@@ -5,8 +5,8 @@
 
 use super::app::{AccountApp, RenameTarget};
 use super::app_state::{PAGE_MIN_WIDTH, apply_counterparty_rename, apply_currency_rename};
+use super::auth;
 use super::confirm::{self, ConfirmAction};
-use super::http;
 use crate::server::models::{Counterparty, Currency, Money};
 use gpui_kit::AppContext as _;
 use gpui_kit::component::{
@@ -200,7 +200,7 @@ impl AccountApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    http::post(
+                    auth::post(
                         &base,
                         "/api/currencies",
                         Some(json!({ "name": name })),
@@ -215,7 +215,7 @@ impl AccountApp {
                         let name = v["name"].as_str().unwrap_or("").to_string();
                         this.currencies.push(Currency { id, name });
                     }
-                    Err(e) => this.push_toast(cx, format!("添加货币失败: {e}")),
+                    Err(e) => this.report(cx, "添加货币失败", e),
                 }
                 cx.notify();
             })
@@ -249,7 +249,7 @@ impl AccountApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    http::post(
+                    auth::post(
                         &base,
                         "/api/counterparties",
                         Some(json!({
@@ -264,7 +264,7 @@ impl AccountApp {
             this.update(cx, |this, cx| {
                 match result {
                     Ok(_) => this.refresh_counterparties(cx),
-                    Err(e) => this.push_toast(cx, format!("添加交易对象失败: {e}")),
+                    Err(e) => this.report(cx, "添加交易对象失败", e),
                 }
                 cx.notify();
             })
@@ -519,7 +519,7 @@ impl AccountApp {
         let body = json!({ "id": id, "name": new_name });
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { http::post(&base, path, Some(body), version) })
+                .background_spawn(async move { auth::post(&base, path, Some(body), version) })
                 .await;
             this.update(cx, |this, cx| {
                 match result {
@@ -544,7 +544,7 @@ impl AccountApp {
                         this.rename_input = None;
                         this.push_toast(cx, "已重命名");
                     }
-                    Err(e) => this.push_toast(cx, format!("重命名失败: {e}")),
+                    Err(e) => this.report(cx, "重命名失败", e),
                 }
                 cx.notify();
             })

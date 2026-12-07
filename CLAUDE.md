@@ -17,11 +17,13 @@
 |---|---|---|
 | 后端 | Rust + axum 0.8 | HTTP/2（axum-server TLS）或 HTTP/3（quinn + h3 + h3-axum） |
 | 数据库 | SQLite + rusqlite (bundled) | 同步轻量库；按月分表 + 对象月度明细 |
-| 前端 | GPUI + gpui-kit 0.10 | 原生桌面渲染（Windows / Linux / macOS） |
+| 前端 | GPUI + gpui-kit 0.12 | 原生桌面渲染（Windows / Linux / macOS） |
 | 日志 | log + env_logger | 前后端均有日志 |
 
 > 0.5.0 起**移除 Dioxus 与 WebAssembly**：只保留 GPUI 桌面客户端。
-> gpui-kit 使用 0.10（依赖 gpui-pre 0.3.12）；API 有疑问时查 `cargo doc -p gpui-kit` 或源码。
+> gpui-kit 使用 0.12（依赖 gpui-component 0.12 / gpui-pre 0.3.15）；新版的 `DatePicker`
+> 使用 `jiff` 时间类型，`ui/date.rs` 负责 chrono ↔ jiff 转换。API 有疑问时查
+> `cargo doc -p gpui-kit` 或源码。
 
 ## 项目结构
 
@@ -50,14 +52,18 @@
         │   ├── money.rs
         │   ├── models.rs
         │   ├── export.rs
+        │   ├── auth.rs       ← 单客户端令牌（申请/校验/滑动续期）
         │   ├── api.rs
         │   └── db.rs + db/month.rs + db/counterparty_monthly.rs
         └── ui.rs + ui/
             ├── app.rs / main_layout.rs / app_state.rs
-            ├── date.rs        ← DatePicker 日期/月份选择封装
+            ├── date.rs        ← DatePicker 日期/月份选择封装（chrono ↔ jiff）
             ├── assets.rs      ← 项目 assets + gpui-kit 资产源、窗口图标
-            ├── http.rs / confirm.rs
+            ├── http.rs        ← HTTP/2 与 HTTP/3 传输层、连接会话
+            ├── auth.rs        ← 客户端令牌层（申请/缓存/失效重试）
+            ├── confirm.rs
             ├── connect.rs / records.rs / master.rs / stats_page.rs
+            ├── record_edit.rs ← 单条记录行内编辑（含预授权开关）
             ├── sankey.rs      ← 桑基图/流向图（纯 div，无第三方绘图库）
             └── export.rs / status_bar.rs / update.rs
 ```
@@ -71,14 +77,20 @@
 
 ## 架构与数据流
 
-- 客户端启动 → 连接页输入地址并选择 HTTP 版本 → `PUT /api/live` 探测 → 拉取对象/货币/版本 → 主界面
+- 客户端启动 → 连接页输入地址并选择 HTTP 版本 → `PUT /api/token` 申请令牌 →
+  `PUT /api/live` 探测 → 拉取对象/货币/版本 → 主界面
+- **单客户端令牌**：后端只保留一个令牌（内存，有效期 5.5 分钟、每次访问滑动续期），
+  只与持正确令牌的客户端通信；已有客户端连接时，第二个客户端申请令牌会得到
+  `409 token_taken`。令牌失效（401 `token_invalid`）时客户端令牌层自动清缓存、
+  重新申请并重试一次；仍拿不到（被抢占/后端不可达）则断开并**返回连接页**。
 - 主界面每 5 分钟自动探测存活；底部状态栏显示存活/失联，点击展开详情
 - 界面提示统一写入 `AccountApp.toast`，底部状态栏显示，3 秒后消失
-- 连接页「连接」兼任进入/返回；地址或协议变化时先断开再重连
+- 连接页「连接」兼任进入/返回；地址或协议变化时先断开再重连（令牌缓存与地址绑定）
 - 桌面端关闭窗口时通过 `window.on_window_should_close` 读取会话中的地址与协议，
-  在独立线程发 `POST /api/close`（1.5s 超时），随后 `cx.quit()` 并返回 `false`，
+  在独立线程发 `POST /api/close`（带令牌，1.5s 超时），随后 `cx.quit()` 并返回 `false`，
   由 GPUI 退出流程统一释放窗口（避免 Windows 重复 DestroyWindow 的无效句柄日志）
-- HTTP 请求统一在 `ui/http.rs` 中通过专用 Tokio 运行时执行，只从 `cx.background_spawn` 调用
+- HTTP 请求统一在 `ui/http.rs`（传输）与 `ui/auth.rs`（令牌层）中通过专用 Tokio
+  运行时执行，只从 `cx.background_spawn` 调用
 
 ## UI 约定（GPUI）
 
@@ -133,6 +145,9 @@ pub struct Money { pub value: i128, pub divisor: i128 }
 - 卡片横向排列（`overflow_x_scrollbar`），每张卡内是表格：
   月份 / 收入 / 收入环比 / 收入同比 / 支出 / 支出环比 / 支出同比 / 结算余额，
   行背景斑马纹交替；环比/同比由 `Money` 计算并格式化为 `12.34%`。
+- 卡片标题显示**两个余额**：`含预授权余额 X · 不含预授权余额 Y`。
+  含预授权 = `counterparties.balance`；不含预授权 = 后端 `balance_excluding_preauth`
+  行（余额减去该对象所有 `preauth = 1` 记录的净影响，见 `month::preauth_delta`）。
 - 展示月份按用户选择的范围连续生成：没有交易的月份收入/支出记 0。
 - 环比/同比使用 `RatioValue` 三态：基准月份早于账号开始记账 → 留空；
   基准月份在范围内但数值为 0 → 显示 `N.A.`；其余为 `12.34%`。
@@ -142,28 +157,39 @@ pub struct Money { pub value: i128, pub divisor: i128 }
 - 导出确认弹窗可选附加 sheet：交易对象卡片、桑基图/流向图；
   两者都保留原始金额分子/分母并开启自动筛选。
 
-## 数据库（`DB_VERSION = 3`）
+## 数据库（`DB_VERSION = 4`）
 
 | 表 | 说明 |
 |---|---|
 | `currencies` | 货币（`UNIQUE(name)`） |
-| `counterparties` | 交易对象（余额 TEXT、`created_month`、`UNIQUE(name,currency_id)`） |
-| `transactions_YYYY_MM` | 月表（组与记录同表，金额 TEXT） |
+| `counterparties` | 交易对象（余额 TEXT、`created_month`、`sort_order`、`UNIQUE(name,currency_id)`） |
+| `transactions_YYYY_MM` | 月表（组与记录同表，金额 TEXT，`preauth` 预授权标记） |
 | `counterparty_monthly_YYYY` | 按年分表：对象 × 货币 × **有交易的月份**：`out_*` / `in_*`（TEXT） |
 
 - 删除旧的 `total_stats`（每月按货币汇总交易量，无业务意义）；`/api/stats*` 改为按需从月表计算。
 - 月度明细**按年分表**（`counterparty_monthly_2026` 等），按需惰性创建。
 - **没有交易的月份不建行**；增删后 `out == 0 && in == 0` 时删除该行。
 - 迁移 `2 → 3`：重建月表/交易对象表把金额 `CAST` 为 TEXT，回填真实交易月份到年表。
+- 迁移 `3 → 4`：纯增量列（都有默认值），月表补 `preauth`、`counterparties` 补 `sort_order`。
 - 旧版单表 `counterparty_monthly` 不再兼容：本地调试库直接删除重建（未发布过该结构）。
-- **所有账务修改必须开启事务**：`add_group` / `add_record` / `delete_group` / `delete_record` / `add_counterparty` / `delete_counterparty` / `delete_currency` / `rename_*`。
+- **所有账务修改必须开启事务**：`add_group` / `add_record` / `update_record` / `delete_group` / `delete_record` / `add_counterparty` / `delete_counterparty` / `delete_currency` / `rename_*`。
 - `adjust_counterparty_balance` 必须在事务内调用；失败时月表、余额、月度明细一起回滚。
+- **预授权**（`preauth = 1`）：表示「已预定但尚未完成的交易」。它照常计入余额与月度统计，
+  只是额外提供「不含预授权」的余额口径（`month::preauth_delta` 汇总其净影响）。
+- **排序计数**（`counterparties.sort_order`）：`add_group` / `add_record` / `update_record` /
+  `delete_record` / `delete_group` 每涉及一个交易对象就 +1（**查询不推进**）；
+  当 `SUM(sort_order) >= 对象数 × 10`（`db::SORT_ORDER_THRESHOLD_FACTOR`）时全部向下整除 2。
+  `list_counterparties` 按 `ORDER BY sort_order DESC, id` 输出，前端直接用该顺序。
 
 ## API
 
 非 RESTful：**PUT = 读，POST = 其余**。
 
+除 `PUT /api/token` 外，所有接口都必须带 `x-auth-token` 头（令牌缺失/失效返回
+`401 token_invalid`，业务层会滑动续期）。
+
 ```text
+PUT  /api/token                      申请令牌（唯一免令牌接口；已有客户端时 409 token_taken）
 PUT  /api/live                       存活检查
 PUT  /api/help                       接口定义
 PUT  /api/version                    API 与数据库版本号
@@ -174,28 +200,30 @@ POST /api/groups                     添加组（含多条记录）
 POST /api/groups/{group_id}/records  往组内添加记录
 POST /api/currencies/rename          重命名货币
 POST /api/counterparties/rename      重命名交易对象
+POST /api/records/update             编辑单条记录（可切换预授权）
 POST /api/currencies/delete          删除货币（须未被引用）
 POST /api/counterparties/delete      删除交易对象（须未被引用）
 POST /api/groups/delete              删除组（按 group_months 定位组实例）
 POST /api/records/delete             删除记录
 PUT  /api/stats                      所有月份统计（按需计算）
 PUT  /api/stats/month                指定月份范围统计
-PUT  /api/stats/objects              按对象统计月范围收支
+PUT  /api/stats/objects              按对象统计月范围收支（含两种余额口径）
 PUT  /api/counterparties/monthly     对象月度明细
-PUT  /api/records                    时间范围记录
+PUT  /api/records                    时间范围记录（含 preauth 标记）
 PUT  /api/records/object             指定对象的时间范围记录
-PUT  /api/counterparties             交易对象列表
+PUT  /api/counterparties             交易对象列表（按 sort_order 降序）
 PUT  /api/currencies                 货币列表
 ```
 
-`API_VERSION = 2`。
+`API_VERSION = 3`。
 
 ## HTTP/2 与 HTTP/3
 
 - 启动参数 `--http-version <2|3>`，默认 2。
   - `2`：TCP + TLS + HTTP/2（axum-server）。
   - `3`：UDP + QUIC（quinn），ALPN `h3`，`h3` + `h3-quinn` + `h3-axum` 复用同一 Router。
-- 启动时安装统一的 rustls crypto provider（ring）。
+- 启动时安装统一的 rustls crypto provider（aws-lc-rs；ring 的 `default_provider`
+  自 rustls 0.23.48 起已 deprecated，且 aws-lc-rs 本就是 reqwest 的默认选择）。
 - `AppState.shutdown` 是协议无关的 `Shutdown`（Notify + 可选 axum handle）。
 - 客户端连接页选择 HTTP/2 或 HTTP/3；HTTP/3 使用 `http3_prior_knowledge()`，不依赖 Alt-Svc。
 - `reqwest` 的 HTTP/3 需要 `--cfg reqwest_unstable`：本地由 `.cargo/config.toml` 提供，CI 通过 `RUSTFLAGS` 提供。
@@ -274,9 +302,10 @@ cargo build --release --bin account_client --features client
 - 所有作业设置 `RUSTFLAGS=--cfg reqwest_unstable`（Linux 计算端同时带 `-C target-feature=+crt-static`）。
 - 不再安装 dioxus-cli、不再构建 WebAssembly。
 - `Cargo.toml` 的 `description` 必须为 ASCII（打包器 code page 限制）。
+- 发布用 `softprops/action-gh-release@v3.0.5`（v3 运行在 Node 24；v2 使用的 Node 20 已被 GitHub 弃用）。
 
 ## 版本
 
-- 当前 `0.5.1`；`Cargo.toml`、`Cargo.lock`、README、本文件、更新日志需同步。
+- 当前 `0.6.0`；`Cargo.toml`、`Cargo.lock`、README、本文件、更新日志需同步。
 
 

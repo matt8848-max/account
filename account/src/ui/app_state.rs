@@ -27,21 +27,30 @@ pub enum Page {
     Stats,
 }
 
-/// 交易对象选择目标（筛选 / 草稿转出 / 草稿转入）
+/// 交易对象选择目标（筛选 / 草稿转出 / 草稿转入 / 记录编辑）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpTarget {
     Query,
     DraftFrom(usize),
     DraftTo(usize),
+    /// 编辑已有记录的转出方
+    RecordFrom,
+    /// 编辑已有记录的转入方
+    RecordTo,
 }
 
 impl CpTarget {
     /// 是否作用于草稿行（而不是筛选条件）。
     pub fn draft_index(self) -> Option<usize> {
         match self {
-            Self::Query => None,
             Self::DraftFrom(i) | Self::DraftTo(i) => Some(i),
+            Self::Query | Self::RecordFrom | Self::RecordTo => None,
         }
+    }
+
+    /// 是否作用于记录编辑态（而不是筛选/草稿）。
+    pub fn is_record_edit(self) -> bool {
+        matches!(self, Self::RecordFrom | Self::RecordTo)
     }
 }
 
@@ -154,6 +163,9 @@ pub struct RecordView {
     pub currency_id: i64,
     pub remark: Option<String>,
     pub traded_at: String,
+    /// 是否为预授权记录（记录行会以不同底色区分）
+    #[serde(default)]
+    pub preauth: bool,
 }
 
 /// 对象统计视图（`/api/stats/objects` 返回）
@@ -177,7 +189,10 @@ pub struct ObjectStatItem {
 pub struct ObjectGroupView {
     pub name: String,
     pub currency: String,
+    /// 当前余额（包含预授权记录）
     pub balance: Money,
+    /// 当前余额（不含预授权记录）：`balance` 去掉预授权记录的净影响
+    pub balance_excluding_preauth: Money,
     pub monthly: Vec<MonthCardRow>,
 }
 
@@ -464,6 +479,7 @@ mod tests {
             currency_id,
             balance: Money::ZERO,
             created_month: "2026-01".into(),
+            sort_order: 0,
         }
     }
 
@@ -482,6 +498,7 @@ mod tests {
             currency_id: 1,
             remark: None,
             traded_at: "2026-11-01T08:00:00".into(),
+            preauth: false,
         }
     }
 

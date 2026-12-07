@@ -25,6 +25,9 @@ pub struct Counterparty {
     pub balance: Money,
     /// 该对象的起始月份（`YYYY-MM`）：月度明细从该月开始连续
     pub created_month: String,
+    /// 排序计数：每次「增/删/改」一条涉及该对象的交易记录都 +1，
+    /// 前端按它从大到小显示（越常用越靠前）；总和达到阈值时整体折半。
+    pub sort_order: i64,
 }
 
 /// 交易组
@@ -58,6 +61,9 @@ pub struct Record {
     pub remark: Option<String>,
     /// 交易时间（精确到秒）
     pub traded_at: String,
+    /// 是否为预授权记录（已预定但尚未完成的交易；同样计入余额与统计）
+    #[serde(default)]
+    pub preauth: bool,
 }
 
 /// 月统计（按货币分别统计）
@@ -104,6 +110,20 @@ pub struct RecordSubmit {
     pub currency_id: i64,
     pub remark: Option<String>,
     pub traded_at: String,
+    /// 是否为预授权记录（缺省 false，兼容旧客户端）
+    #[serde(default)]
+    pub preauth: bool,
+}
+
+/// 单条记录编辑请求
+///
+/// `traded_at` 是**编辑前**的交易时间，用于定位记录所在的月表；
+/// 新内容放在 `record` 里（其中的 `traded_at` 是新时间，跨月时会迁移记录）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordUpdate {
+    pub id: i64,
+    pub traded_at: String,
+    pub record: RecordSubmit,
 }
 
 /// 货币提交

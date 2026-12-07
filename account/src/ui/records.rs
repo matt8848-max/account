@@ -8,13 +8,13 @@ use super::app_state::{
     CpTarget, DraftCurrencyCheck, PAGE_MIN_WIDTH, RecordView, check_draft_currency, cp_label,
     filter_candidates, sort_records,
 };
+use super::auth;
 use super::confirm::{self, ConfirmAction};
 use super::date;
-use super::http;
 use crate::server::models::Money;
 use gpui_kit::AppContext as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     date_picker::DatePicker,
     h_flex,
@@ -200,6 +200,7 @@ impl AccountApp {
             amount,
             remark,
             traded_at,
+            preauth: false,
         });
     }
 
@@ -293,6 +294,28 @@ impl AccountApp {
                 })
         };
 
+        // 预授权开关：切换该行是否为「已预定但尚未完成」的交易
+        let preauth_button = {
+            let entity = entity.clone();
+            let on = row.preauth;
+            Button::new(SharedString::from(format!("draft-preauth-{idx}")))
+                .small()
+                .selected(on)
+                .label(if on {
+                    "预授权：开"
+                } else {
+                    "预授权：关"
+                })
+                .on_click(move |_, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        if let Some(draft) = this.group_drafts.get_mut(idx) {
+                            draft.preauth = !draft.preauth;
+                        }
+                        cx.notify();
+                    });
+                })
+        };
+
         h_flex()
             .gap_2()
             .items_center()
@@ -302,6 +325,7 @@ impl AccountApp {
             .child(currency_button)
             .child(div().w(px(200.)).child(DatePicker::new(&row.traded_at)))
             .child(div().w(px(200.)).child(Input::new(&row.remark)))
+            .child(preauth_button)
             .child(copy_previous)
             .child(remove_button)
     }
@@ -349,6 +373,7 @@ impl AccountApp {
                 "currency_id": d.currency_id,
                 "remark": if remark.is_empty() { None } else { Some(remark) },
                 "traded_at": date::to_api_datetime(traded_at),
+                "preauth": d.preauth,
             }));
         }
         let body = json!({ "name": name, "records": records });
@@ -357,7 +382,7 @@ impl AccountApp {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(
-                    async move { http::post(&base, "/api/groups", Some(body), version) },
+                    async move { auth::post(&base, "/api/groups", Some(body), version) },
                 )
                 .await;
             this.update_in(cx, |this, window, cx| {
@@ -371,7 +396,7 @@ impl AccountApp {
                         this.refresh_counterparties(cx);
                         this.refresh_records(cx);
                     }
-                    Err(e) => this.push_toast(cx, format!("创建失败: {e}")),
+                    Err(e) => this.report(cx, "创建失败", e),
                 }
                 cx.notify();
             })
@@ -380,14 +405,21 @@ impl AccountApp {
         .detach();
     }
 
-    /// 单条交易记录行。
+    /// 单条交易记录行（正在编辑的记录改为编辑行）。
     pub fn record_row(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         rec: RecordView,
-    ) -> impl IntoElement {
-        let _ = &window;
+    ) -> gpui_kit::AnyElement {
+        // 正在编辑的记录：整行换成编辑控件
+        if self
+            .record_edit
+            .as_ref()
+            .is_some_and(|draft| draft.id == rec.id)
+        {
+            return self.record_edit_row(window, cx);
+        }
         let entity = cx.entity();
         let id = rec.id;
         let gid = rec.group_id;
@@ -401,7 +433,19 @@ impl AccountApp {
         let amount = format!("{} {}", rec.amount, rec.currency);
         let remark = rec.remark.clone();
         let from_to = format!("{} → {}", rec.from, rec.to);
+        let preauth = rec.preauth;
 
+        let edit_record = {
+            let entity = entity.clone();
+            let rec = rec.clone();
+            Button::new(SharedString::from(format!("edit-rec-{id}")))
+                .small()
+                .label("✎ 编辑")
+                .on_click(move |_, window, cx| {
+                    let rec = rec.clone();
+                    entity.update(cx, |this, cx| this.open_record_edit(window, cx, rec));
+                })
+        };
         let delete_record = {
             let entity = entity.clone();
             let traded_at = traded_at.clone();
@@ -450,12 +494,27 @@ impl AccountApp {
                 })
         };
 
-        h_flex()
-            .gap_2()
-            .items_center()
-            .text_sm()
-            .child(div().w(px(150.)).child(traded_at_display))
+        // 预授权记录用暖色底区分（正式交易保持默认背景）
+        let row = h_flex().gap_2().items_center().text_sm();
+        let row = if preauth {
+            row.bg(gpui_kit::hsla(0.11, 0.85, 0.90, 0.45))
+                .rounded(px(4.))
+        } else {
+            row
+        };
+        row.child(div().w(px(150.)).child(traded_at_display))
             .child(div().flex_1().min_w_0().child(from_to))
+            .child(if preauth {
+                div()
+                    .px_1()
+                    .rounded(px(4.))
+                    .bg(gpui_kit::hsla(0.08, 0.9, 0.50, 0.95))
+                    .text_color(gpui_kit::hsla(0.0, 0.0, 1.0, 1.0))
+                    .child("预授权")
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            })
             .child(
                 div()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -469,6 +528,7 @@ impl AccountApp {
             } else {
                 div().into_any_element()
             })
+            .child(edit_record)
             .child(delete_record)
             // 组名位于「删除本条」与「删除整组」之间，便于确认该记录属于哪个组。
             .child(
@@ -479,6 +539,7 @@ impl AccountApp {
                     .child(group_label_text),
             )
             .child(delete_group)
+            .into_any_element()
     }
 
     /// 弹出交易对象选择窗口（筛选 / 草稿转出 / 草稿转入共用）。
@@ -569,6 +630,11 @@ impl AccountApp {
             self.refresh_records(cx);
             return;
         }
+        // 记录编辑态：交给 record_edit 模块处理（规则与草稿行一致）
+        if target.is_record_edit() {
+            self.apply_record_edit_cp(target, id, cx);
+            return;
+        }
         let Some(idx) = target.draft_index() else {
             return;
         };
@@ -601,7 +667,8 @@ impl AccountApp {
             match target {
                 CpTarget::DraftFrom(_) => row.from_id = id,
                 CpTarget::DraftTo(_) => row.to_id = id,
-                CpTarget::Query => {}
+                // 记录编辑态已在函数开头分流，这里不会命中
+                CpTarget::Query | CpTarget::RecordFrom | CpTarget::RecordTo => {}
             }
             match check {
                 DraftCurrencyCheck::Matched(currency_id) => row.currency_id = currency_id,
@@ -645,8 +712,9 @@ impl AccountApp {
         row.to_id = to_id;
         row.currency_id = currency_id;
         if let Some(dt) = traded_at {
-            row.traded_at
-                .update(cx, |state, cx| state.set_date_time(dt, window, cx));
+            row.traded_at.update(cx, |state, cx| {
+                date::set_picker_datetime(state, dt, window, cx);
+            });
         }
         cx.notify();
     }

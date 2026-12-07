@@ -4,7 +4,8 @@
 //! - [`app`]          — 根视图 `AccountApp`（状态 + 生命周期 + 页面路由）
 //! - [`main_layout`]  — 200px 侧栏 + 内容区（双向滚动） + 26px 底部状态栏
 //! - [`connect`]      — 连接页（地址 / HTTP 版本 / 连接·断开·关闭服务器）
-//! - [`records`]      — 交易记录页（筛选、新建组、删除、排序）
+//! - [`records`]      — 交易记录页（筛选、新建组、删除、排序、编辑、预授权）
+//! - [`record_edit`]  — 单条记录的行内编辑（预授权可切换）
 //! - [`master`]       — 交易对象/货币页（含重命名）
 //! - [`stats_page`]   — 数据统计页（双栏选择、卡片、桑基图、导出入口）
 //! - [`sankey`]       — 桑基图/流向图绘制（纯 div 实现，无第三方绘图库）
@@ -12,7 +13,8 @@
 //! - [`status_bar`]   — 底部状态栏（后端状态 / 更新 / 提示 / 进度）
 //! - [`update`]       — GitHub 版本检测
 //! - [`app_state`]    — 与渲染无关的状态类型与纯函数（含测试）
-//! - [`http`]         — HTTP/2 与 HTTP/3 请求、连接会话
+//! - [`http`]         — HTTP/2 与 HTTP/3 传输层、连接会话
+//! - [`auth`]         — 客户端令牌层（申请/缓存/失效重试）
 //! - [`confirm`]      — 通用确认弹窗（含导出选项）
 //!
 //! 每个子文件内自带测试；跨文件联动测试放在本文件底部。
@@ -20,6 +22,7 @@
 pub mod app;
 pub mod app_state;
 pub mod assets;
+pub mod auth;
 pub mod confirm;
 pub mod connect;
 pub mod date;
@@ -27,6 +30,7 @@ pub mod export;
 pub mod http;
 pub mod main_layout;
 pub mod master;
+pub mod record_edit;
 pub mod records;
 pub mod sankey;
 pub mod stats_page;
