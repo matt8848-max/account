@@ -11,6 +11,10 @@
 //! - 金额列从 INTEGER（i64/u32）升级为 **TEXT（i128/i128）**；
 //! - 新增按年分表的 `counterparty_monthly_YYYY`，**没有交易的月份不建行**；
 //! - 所有账务修改函数都要求 `&mut Connection` 并在事务内执行。
+//!
+//! 版本 4 的关键变化（详见 [`migrate`]）：
+//! - 月表新增 `preauth`（预授权标记：已预定但尚未完成的交易）；
+//! - `counterparties` 新增 `sort_order`（常用对象排前的排序计数）。
 
 use super::models::{Counterparty, Currency, Money};
 use anyhow::{Context, Result};
@@ -27,7 +31,14 @@ pub mod month;
 /// - 2：月表新增 `group_months` 列
 /// - 3：金额列升级为 TEXT(i128)、删除 `total_stats`、新增按年分表的
 ///   `counterparty_monthly_YYYY`（无交易不建行）
-pub const DB_VERSION: i64 = 3;
+/// - 4：月表新增 `preauth`（预授权），`counterparties` 新增 `sort_order`（排序计数）
+pub const DB_VERSION: i64 = 4;
+
+/// 交易对象排序计数的折半阈值系数：**总和 ≥ 对象数量 × 该系数** 时整体折半。
+///
+/// 取 10 是需求约定：对象越多阈值越大，折半频率与对象规模成反比，
+/// 既保证常用对象持续靠前，又不会让数值无限增长。
+pub const SORT_ORDER_THRESHOLD_FACTOR: i64 = 10;
 
 /// 当前本地月份（`YYYY-MM`），用于新建交易对象的 `created_month`。
 pub fn current_month() -> String {
@@ -118,22 +129,25 @@ pub fn open(path: &Path) -> Result<Connection> {
 /// `N-1` 升级到 `N`；更旧版本拒绝升级，避免跳过中间迁移。
 ///
 /// 特殊豁免：版本 0 与 1 结构相同（0 只是“忘了写版本号”），因此
-/// 0/1 先执行 1→2，再执行 2→3；版本 2 直接执行 2→3。
+/// 0/1 先执行 1→2，再执行 2→3、3→4；版本 2 执行 2→3、3→4；版本 3 只执行 3→4。
 pub fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = db_version(conn)?;
     if version == DB_VERSION {
         return Ok(());
     }
-    if !(0..=2).contains(&version) {
+    if !(0..=3).contains(&version) {
         return Err(anyhow::anyhow!(
-            "数据库版本 {version} 过旧：仅支持从版本 0/1/2 升级到当前版本 {DB_VERSION}，请使用与新版本匹配的程序"
+            "数据库版本 {version} 过旧：仅支持从版本 0/1/2/3 升级到当前版本 {DB_VERSION}，请使用与新版本匹配的程序"
         ));
     }
 
     if version <= 1 {
         migrate_v1_to_v2(conn)?;
     }
-    migrate_v2_to_v3(conn)?;
+    if version <= 2 {
+        migrate_v2_to_v3(conn)?;
+    }
+    migrate_v3_to_v4(conn)?;
 
     conn.execute_batch(&format!("PRAGMA user_version = {DB_VERSION};"))
         .context("写入数据库版本号失败")?;
@@ -247,6 +261,29 @@ fn migrate_v2_to_v3(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// 数据库版本 3 → 4 的迁移。
+///
+/// 纯增量列（都有默认值），因此不需要重建表：
+/// - 每个月表补 `preauth INTEGER NOT NULL DEFAULT 0`（历史记录一律视为正式交易）；
+/// - `counterparties` 补 `sort_order INTEGER NOT NULL DEFAULT 0`。
+fn migrate_v3_to_v4(conn: &Connection) -> Result<()> {
+    let tables = existing_transaction_tables(conn)?;
+    for table in &tables {
+        ensure_column(conn, table, "preauth", "INTEGER NOT NULL DEFAULT 0")?;
+    }
+    ensure_column(
+        conn,
+        "counterparties",
+        "sort_order",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    log::info!(
+        "数据库迁移 3→4 完成：{} 个月表补 preauth，counterparties 补 sort_order",
+        tables.len()
+    );
+    Ok(())
+}
+
 /// 月表 DDL（金额为 TEXT，保存 i128 的十进制字符串）。
 fn month_table_ddl(table: &str) -> String {
     format!(
@@ -260,13 +297,14 @@ fn month_table_ddl(table: &str) -> String {
             amount_value   TEXT NOT NULL,
             amount_divisor TEXT NOT NULL,
             currency_id    INTEGER NOT NULL REFERENCES currencies(id),
+            preauth        INTEGER NOT NULL DEFAULT 0,
             remark         TEXT,
             traded_at      TEXT NOT NULL
         );"
     )
 }
 
-/// 交易对象表 DDL（金额 TEXT + 起始月份）。
+/// 交易对象表 DDL（金额 TEXT + 起始月份 + 排序计数）。
 fn counterparties_ddl(table: &str) -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS `{table}` (
@@ -276,6 +314,7 @@ fn counterparties_ddl(table: &str) -> String {
             balance_value   TEXT NOT NULL DEFAULT '0',
             balance_divisor TEXT NOT NULL DEFAULT '1',
             created_month   TEXT NOT NULL,
+            sort_order      INTEGER NOT NULL DEFAULT 0,
             UNIQUE(name, currency_id)
         );"
     )
@@ -431,6 +470,7 @@ pub fn ensure_month_table(conn: &Connection, month: &str) -> Result<String> {
     // 旧月表可能缺列，补上（新表已包含，不会重复添加）。
     ensure_column(conn, &table, "group_name", "TEXT")?;
     ensure_column(conn, &table, "group_months", "TEXT")?;
+    ensure_column(conn, &table, "preauth", "INTEGER NOT NULL DEFAULT 0")?;
     Ok(table)
 }
 
@@ -520,11 +560,14 @@ pub fn add_counterparty(
     Ok(id)
 }
 
-/// 列出全部交易对象
+/// 列出全部交易对象（按排序计数从大到小，同值按 id 升序）。
+///
+/// `sort_order` 由「增/删/改一条涉及该对象的交易记录」推进，见
+/// [`touch_counterparties`]；前端直接使用该顺序即可，无需再排序。
 pub fn list_counterparties(conn: &Connection) -> Result<Vec<Counterparty>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, currency_id, balance_value, balance_divisor, created_month
-         FROM counterparties ORDER BY id",
+        "SELECT id, name, currency_id, balance_value, balance_divisor, created_month, sort_order
+         FROM counterparties ORDER BY sort_order DESC, id",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(Counterparty {
@@ -533,6 +576,7 @@ pub fn list_counterparties(conn: &Connection) -> Result<Vec<Counterparty>> {
             currency_id: r.get(2)?,
             balance: read_money(r, 3)?,
             created_month: r.get(5)?,
+            sort_order: r.get(6)?,
         })
     })?;
     let mut out = Vec::new();
@@ -540,6 +584,46 @@ pub fn list_counterparties(conn: &Connection) -> Result<Vec<Counterparty>> {
         out.push(row?);
     }
     Ok(out)
+}
+
+/// 推进交易对象的排序计数，并在总和达到阈值时整体折半。
+///
+/// - 每个 `id` 各 `+1`（重复 id 只算一次）；
+/// - 当 `SUM(sort_order) >= 交易对象数量 × SORT_ORDER_THRESHOLD_FACTOR` 时，
+///   所有对象的计数**向下整除 2**：相对顺序不变，数值不会无限增长；
+/// - 交易对象数量为 0 时什么都不做。
+///
+/// 只应在「增 / 删 / 改一条交易记录」的路径调用（查询不推进计数）。
+/// 调用方若已开启事务，直接传 `&Transaction` 即可（自动解引用到 `&Connection`）。
+pub fn touch_counterparties(conn: &Connection, ids: &[i64]) -> Result<()> {
+    let mut unique: Vec<i64> = ids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.is_empty() {
+        return Ok(());
+    }
+
+    for id in &unique {
+        conn.execute(
+            "UPDATE counterparties SET sort_order = sort_order + 1 WHERE id = ?1",
+            [id],
+        )?;
+    }
+
+    let (sum, count): (i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(sort_order), 0), COUNT(*) FROM counterparties",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if count == 0 {
+        return Ok(());
+    }
+    let threshold = count.saturating_mul(SORT_ORDER_THRESHOLD_FACTOR);
+    if sum >= threshold {
+        conn.execute("UPDATE counterparties SET sort_order = sort_order / 2", [])?;
+        log::debug!("交易对象排序计数折半：总和 {sum} ≥ 阈值 {threshold}（{count} 个对象）");
+    }
+    Ok(())
 }
 
 /// 重命名交易对象。
@@ -683,12 +767,33 @@ mod tests {
         assert_ne!(balance, Money::new(1125, 10).unwrap());
     }
 
-    /// 验证新建数据库直接是版本 3：无 total_stats、无单表 counterparty_monthly，
-    /// 年表按需创建。
+    /// 验证新建数据库直接是当前版本：无 total_stats、无单表 counterparty_monthly，
+    /// 年表按需创建；月表带 preauth、交易对象带 sort_order。
     #[test]
-    fn open_creates_v3_without_total_stats_or_monthly_tables() {
+    fn open_creates_current_schema_without_total_stats_or_monthly_tables() {
         let conn = open(Path::new(":memory:")).unwrap();
         assert_eq!(db_version(&conn).unwrap(), DB_VERSION);
+        // 版本 4 新增列：counterparties.sort_order
+        let has_sort_order: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('counterparties') WHERE name='sort_order')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_sort_order);
+        // 版本 4 新增列：月表 preauth（建表即包含）
+        let table = ensure_month_table(&conn, "2026-08").unwrap();
+        let has_preauth: bool = conn
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='preauth')"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_preauth);
         let has_total_stats: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='total_stats')",
@@ -865,5 +970,136 @@ mod tests {
         assert_eq!(rows[1].month, "2026-09");
         // 不相等断言：不能补出空月份
         assert_ne!(rows.len(), 3);
+    }
+
+    /// 验证 v3 → v4 迁移：月表补 `preauth`（历史记录默认 0），
+    /// `counterparties` 补 `sort_order`（默认 0），版本号升到 4。
+    #[test]
+    fn migrate_v3_to_v4_should_add_preauth_and_sort_order() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE currencies (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
+             CREATE TABLE counterparties (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name TEXT NOT NULL,
+                 currency_id INTEGER NOT NULL REFERENCES currencies(id),
+                 balance_value TEXT NOT NULL DEFAULT '0',
+                 balance_divisor TEXT NOT NULL DEFAULT '1',
+                 created_month TEXT NOT NULL,
+                 UNIQUE(name, currency_id)
+             );
+             CREATE TABLE transactions_2026_08 (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 group_id INTEGER NOT NULL,
+                 group_name TEXT,
+                 group_months TEXT,
+                 from_id INTEGER NOT NULL,
+                 to_id INTEGER NOT NULL,
+                 amount_value TEXT NOT NULL,
+                 amount_divisor TEXT NOT NULL,
+                 currency_id INTEGER NOT NULL,
+                 remark TEXT,
+                 traded_at TEXT NOT NULL
+             );
+             INSERT INTO currencies (id, name) VALUES (1, 'RMB');
+             INSERT INTO counterparties (id, name, currency_id, created_month)
+                 VALUES (1, '钱包', 1, '2026-08');
+             INSERT INTO transactions_2026_08
+                 (group_id, from_id, to_id, amount_value, amount_divisor, currency_id, traded_at)
+                 VALUES (1, 1, 1, '100', '1', 1, '2026-08-14T10:30:00');
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        assert_eq!(db_version(&conn).unwrap(), DB_VERSION);
+
+        // 月表补出 preauth，历史记录默认 0（不是预授权）
+        let preauth_ty: String = conn
+            .query_row(
+                "SELECT type FROM pragma_table_info('transactions_2026_08') WHERE name='preauth'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preauth_ty, "INTEGER");
+        let preauth: i64 = conn
+            .query_row("SELECT preauth FROM transactions_2026_08", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(preauth, 0);
+        assert_ne!(preauth, 1);
+
+        // 交易对象补出 sort_order，历史对象为 0
+        let sort_order: i64 = conn
+            .query_row(
+                "SELECT sort_order FROM counterparties WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sort_order, 0);
+    }
+
+    /// 验证排序计数：每次调用涉及的对象各 +1；总和达到「对象数 × 10」时
+    /// 全部向下整除 2（相对顺序不变、数值不再增长）。
+    #[test]
+    fn touch_counterparties_should_increment_and_halve_at_threshold() {
+        let mut conn = test_conn();
+        let cid = add_currency(&conn, "RMB").unwrap();
+        let a = add_counterparty(&mut conn, "A", cid, Money::ZERO).unwrap();
+        let b = add_counterparty(&mut conn, "B", cid, Money::ZERO).unwrap();
+        let c = add_counterparty(&mut conn, "C", cid, Money::ZERO).unwrap();
+
+        // 1~29：不折半（3 个对象时阈值 = 30）
+        for _ in 0..29 {
+            touch_counterparties(&conn, &[a]).unwrap();
+        }
+        let list = list_counterparties(&conn).unwrap();
+        let order_of = |id: i64| list.iter().find(|x| x.id == id).unwrap().sort_order;
+        assert_eq!(order_of(a), 29);
+        assert_eq!(order_of(b), 0);
+        // 29 仍小于阈值，数值保持原样
+        assert_ne!(order_of(a), 14);
+
+        // 第 30 次：总和达到阈值 → 全部折半（29+1=30 → 15）
+        touch_counterparties(&conn, &[a]).unwrap();
+        let list = list_counterparties(&conn).unwrap();
+        let order_of = |id: i64| list.iter().find(|x| x.id == id).unwrap().sort_order;
+        assert_eq!(order_of(a), 15);
+        assert_eq!(order_of(b), 0);
+        // 最常用的对象仍排第一（折半不会改变相对顺序）
+        assert_eq!(list[0].id, a);
+
+        // 重复 id 只算一次 + 空列表无副作用
+        touch_counterparties(&conn, &[b, b, b]).unwrap();
+        let list = list_counterparties(&conn).unwrap();
+        let order_of = |id: i64| list.iter().find(|x| x.id == id).unwrap().sort_order;
+        assert_eq!(order_of(b), 1);
+        assert_eq!(order_of(c), 0);
+        touch_counterparties(&conn, &[]).unwrap();
+        let list = list_counterparties(&conn).unwrap();
+        assert_eq!(list.iter().find(|x| x.id == c).unwrap().sort_order, 0);
+        // 不相等断言：B 与 C 的计数必须不同（B 被推进过一次）
+        assert_ne!(
+            list.iter().find(|x| x.id == b).unwrap().sort_order,
+            list.iter().find(|x| x.id == c).unwrap().sort_order
+        );
+    }
+
+    /// 验证交易对象列表按排序计数从大到小输出（同值按 id 升序）。
+    #[test]
+    fn list_counterparties_should_order_by_sort_order_desc() {
+        let mut conn = test_conn();
+        let cid = add_currency(&conn, "RMB").unwrap();
+        let first = add_counterparty(&mut conn, "最早创建", cid, Money::ZERO).unwrap();
+        let second = add_counterparty(&mut conn, "常用", cid, Money::ZERO).unwrap();
+        // 常用对象被访问两次 → 排到最前
+        touch_counterparties(&conn, &[second]).unwrap();
+        let list = list_counterparties(&conn).unwrap();
+        assert_eq!(list[0].id, second);
+        assert_eq!(list[1].id, first);
+        // 不相等断言：顺序不能仍按 id 升序
+        assert_ne!(list[0].id, first);
     }
 }

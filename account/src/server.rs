@@ -7,6 +7,7 @@
 //! - [`money`]   — 定点数金额（前后端共用；`Display`/`FromStr`/比较 trait/四则运算）
 //! - [`models`]  — 数据模型（前后端共用，纯 serde）
 //! - [`export`]  — xlsx 导出（前后端共用，纯逻辑，不触碰文件系统）
+//! - [`auth`]    — 单客户端令牌（仅 native；只与持正确令牌的客户端通信）
 //! - [`api`]     — HTTP API（仅 native；PUT=读，POST=其余）
 //! - [`db`]      — SQLite 数据访问层（仅 native；按月分表 + 对象月度明细）
 //!
@@ -19,6 +20,8 @@ pub mod money;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod api;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod auth;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod db;
 

@@ -6,11 +6,11 @@ use crate::server::models::{
     Money, MonthStats, ObjectStatsQuery, RangeQuery, Record, RecordSubmit,
 };
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
     adjust_counterparty_balance, counterparty_monthly, ensure_month_table, money_to_text,
-    month_table_name, read_money,
+    month_table_name, read_money, touch_counterparties,
 };
 
 /// 按一条记录联动余额与对象月度明细：转出方减少、转入方增加。
@@ -177,8 +177,8 @@ pub fn add_group(conn: &mut Connection, name: &str, records: &[RecordSubmit]) ->
         tx.execute(
             &format!(
                 "INSERT INTO `{table}`
-                 (group_id, group_name, group_months, from_id, to_id, amount_value, amount_divisor, currency_id, remark, traded_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+                 (group_id, group_name, group_months, from_id, to_id, amount_value, amount_divisor, currency_id, preauth, remark, traded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
             ),
             params![
                 group_id,
@@ -189,6 +189,7 @@ pub fn add_group(conn: &mut Connection, name: &str, records: &[RecordSubmit]) ->
                 amount_value,
                 amount_divisor,
                 rec.currency_id,
+                rec.preauth,
                 rec.remark,
                 rec.traded_at
             ],
@@ -197,6 +198,9 @@ pub fn add_group(conn: &mut Connection, name: &str, records: &[RecordSubmit]) ->
         // 余额 + 对象月度明细联动：转出方减少、转入方增加
         apply_record(&tx, rec)?;
     }
+    // 涉及到的交易对象各推进一次排序计数（增删改才计数，查询不算）
+    let touched: Vec<i64> = records.iter().flat_map(|r| [r.from_id, r.to_id]).collect();
+    touch_counterparties(&tx, &touched)?;
     tx.commit().context("提交事务失败")?;
     Ok(group_id)
 }
@@ -249,8 +253,8 @@ pub fn add_record(
     tx.execute(
         &format!(
             "INSERT INTO `{table}`
-             (group_id, group_name, group_months, from_id, to_id, amount_value, amount_divisor, currency_id, remark, traded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+             (group_id, group_name, group_months, from_id, to_id, amount_value, amount_divisor, currency_id, preauth, remark, traded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
         ),
         params![
             group_id,
@@ -261,6 +265,7 @@ pub fn add_record(
             amount_value,
             amount_divisor,
             rec.currency_id,
+            rec.preauth,
             rec.remark,
             rec.traded_at
         ],
@@ -279,6 +284,7 @@ pub fn add_record(
             params![joined, group_id],
         )?;
     }
+    touch_counterparties(&tx, &[rec.from_id, rec.to_id])?;
     let id = tx.last_insert_rowid();
     tx.commit().context("提交事务失败")?;
     Ok(id)
@@ -306,6 +312,7 @@ pub fn delete_group(
         }
     };
     let mut deleted = 0usize;
+    let mut touched: Vec<i64> = Vec::new();
     for m in &months {
         let table = month_table_name(m);
         if !table_exists(&tx, &table)? {
@@ -336,6 +343,8 @@ pub fn delete_group(
         for row in rows {
             let (from_id, to_id, amount, currency_id) = row?;
             reverse_record(&tx, from_id, to_id, currency_id, amount, m)?;
+            touched.push(from_id);
+            touched.push(to_id);
         }
         let n = tx.execute(
             &format!("DELETE FROM `{table}` WHERE group_id = ?1"),
@@ -343,6 +352,7 @@ pub fn delete_group(
         )?;
         deleted += n;
     }
+    touch_counterparties(&tx, &touched)?;
     tx.commit().context("提交事务失败")?;
     Ok(deleted)
 }
@@ -353,6 +363,7 @@ pub fn delete_group(
 /// 避免新方案下误删同 group_id 的其他月份组。
 fn delete_group_sweep(conn: &Connection, group_id: i64) -> Result<usize> {
     let mut deleted = 0usize;
+    let mut touched: Vec<i64> = Vec::new();
     for table in existing_month_tables(conn)? {
         let month = table
             .strip_prefix("transactions_")
@@ -375,6 +386,8 @@ fn delete_group_sweep(conn: &Connection, group_id: i64) -> Result<usize> {
         for row in rows {
             let (from_id, to_id, amount, currency_id) = row?;
             reverse_record(conn, from_id, to_id, currency_id, amount, &month)?;
+            touched.push(from_id);
+            touched.push(to_id);
         }
         let n = conn.execute(
             &format!(
@@ -385,6 +398,7 @@ fn delete_group_sweep(conn: &Connection, group_id: i64) -> Result<usize> {
         )?;
         deleted += n;
     }
+    touch_counterparties(conn, &touched)?;
     Ok(deleted)
 }
 
@@ -422,6 +436,8 @@ pub fn delete_record(conn: &mut Connection, month: &str, record_id: i64) -> Resu
     {
         // 余额 + 对象月度明细反向
         reverse_record(&tx, from_id, to_id, currency_id, amount, month)?;
+        // 删除也算一次访问：推进涉及对象的排序计数
+        touch_counterparties(&tx, &[from_id, to_id])?;
         // 记录可能被删掉而改变组的月份集合，重新聚合回写。
         // 新方案下同 group_id 可在不同月份复用，需用本记录的 group_months 定位组实例。
         if let Some(gm) = gm {
@@ -434,14 +450,174 @@ pub fn delete_record(conn: &mut Connection, month: &str, record_id: i64) -> Resu
     Ok(n > 0)
 }
 
-/// 查询指定时间范围（可选交易对象过滤）的所有记录，跨月表
+/// 编辑单条记录。
+///
+/// 一次事务内联动：月表行、交易对象余额、对象月度明细、组月份集合。
+/// - **同月编辑**：原地 `UPDATE`（记录 ID 不变）；
+/// - **跨月编辑**：从原月表删除、在目标月表重建（各月表自增主键独立，
+///   因此记录 ID 会变），组归属 `group_id` / `group_name` 保持不变；
+/// - `preauth` 可随时切换（正式交易 ↔ 预授权），余额与统计口径不变。
+///
+/// `month` 是**编辑前**记录所在月份（调用方由旧 `traded_at` 得出）。
+/// 返回新记录 ID；记录不存在时返回 `Ok(None)`。
+pub fn update_record(
+    conn: &mut Connection,
+    month: &str,
+    record_id: i64,
+    rec: &RecordSubmit,
+) -> Result<Option<i64>> {
+    validate_remark(&rec.remark)?;
+    validate_positive_amount(&rec.amount)?;
+    validate_no_cross_currency(conn, std::slice::from_ref(rec))?;
+
+    let tx = conn.transaction().context("开启事务失败")?;
+    let old_table = month_table_name(month);
+    if !table_exists(&tx, &old_table)? {
+        tx.commit().context("提交事务失败")?;
+        return Ok(None);
+    }
+    // 旧记录：组归属 + 金额 + 货币（用于冲销）
+    let old = tx
+        .query_row(
+            &format!(
+                "SELECT group_id, group_name, group_months, from_id, to_id,
+                        amount_value, amount_divisor, currency_id
+                 FROM `{old_table}` WHERE id = ?1"
+            ),
+            [record_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    read_money(r, 5)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((group_id, group_name, group_months, old_from, old_to, old_amount, old_currency)) =
+        old
+    else {
+        tx.commit().context("提交事务失败")?;
+        return Ok(None);
+    };
+
+    // 冲销旧记录（余额反向 + 月度明细反向）
+    reverse_record(&tx, old_from, old_to, old_currency, old_amount, month)?;
+
+    let new_month = month_of(&rec.traded_at).to_string();
+    let (amount_value, amount_divisor) = money_to_text(rec.amount);
+    // 组实例涉及的月份集合：沿用旧值，保证跨月后仍能定位到同一个组
+    let mut months: std::collections::BTreeSet<String> = group_months
+        .as_deref()
+        .map(|gm| gm.split(',').map(|s| s.trim().to_string()).collect())
+        .unwrap_or_default();
+    if months.is_empty() {
+        months.insert(month.to_string());
+    }
+    months.insert(new_month.clone());
+
+    let new_id = if new_month == month {
+        // 同月：原地更新
+        tx.execute(
+            &format!(
+                "UPDATE `{old_table}` SET from_id = ?2, to_id = ?3, amount_value = ?4,
+                        amount_divisor = ?5, currency_id = ?6, preauth = ?7,
+                        remark = ?8, traded_at = ?9
+                 WHERE id = ?1"
+            ),
+            params![
+                record_id,
+                rec.from_id,
+                rec.to_id,
+                amount_value,
+                amount_divisor,
+                rec.currency_id,
+                rec.preauth,
+                rec.remark,
+                rec.traded_at
+            ],
+        )?;
+        record_id
+    } else {
+        // 跨月：删除旧行，在目标月表重建（沿用组归属）
+        tx.execute(
+            &format!("DELETE FROM `{old_table}` WHERE id = ?1"),
+            [record_id],
+        )?;
+        let target_table = ensure_month_table(&tx, &new_month)?;
+        tx.execute(
+            &format!(
+                "INSERT INTO `{target_table}`
+                 (group_id, group_name, group_months, from_id, to_id, amount_value,
+                  amount_divisor, currency_id, preauth, remark, traded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+            ),
+            params![
+                group_id,
+                group_name,
+                months.iter().cloned().collect::<Vec<_>>().join(","),
+                rec.from_id,
+                rec.to_id,
+                amount_value,
+                amount_divisor,
+                rec.currency_id,
+                rec.preauth,
+                rec.remark,
+                rec.traded_at
+            ],
+        )?;
+        tx.last_insert_rowid()
+    };
+
+    // 应用新记录（余额 + 月度明细）
+    apply_record(&tx, rec)?;
+    // 组月份集合可能变化：跨月时旧月可能已无记录、新月可能新增
+    refresh_group_months(&tx, group_id, &months)?;
+    // 修改也算一次访问：推进涉及的交易对象排序计数
+    touch_counterparties(&tx, &[old_from, old_to, rec.from_id, rec.to_id])?;
+
+    tx.commit().context("提交事务失败")?;
+    Ok(Some(new_id))
+}
+
+/// 某个交易对象上「预授权」记录对余额的净影响（转入为正、转出为负）。
+///
+/// 不含预授权的余额 = 当前余额 − 该值（见 `api::object_stats`）。
+/// 预授权记录同样参与余额与月度统计，这里只是把它的影响单独算出来。
+pub fn preauth_delta(conn: &Connection, counterparty_id: i64) -> Result<Money> {
+    let mut total = Money::ZERO;
+    for table in existing_month_tables(conn)? {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT from_id, amount_value, amount_divisor FROM `{table}`
+             WHERE preauth = 1 AND (from_id = ?1 OR to_id = ?1)"
+        ))?;
+        let rows = stmt.query_map([counterparty_id], |r| {
+            Ok((r.get::<_, i64>(0)?, read_money(r, 1)?))
+        })?;
+        for row in rows {
+            let (from_id, amount) = row?;
+            let delta = if from_id == counterparty_id {
+                amount.checked_neg().map_err(|e| anyhow::anyhow!(e))?
+            } else {
+                amount
+            };
+            total = total.checked_add(delta).map_err(|e| anyhow::anyhow!(e))?;
+        }
+    }
+    Ok(total.normalized())
+}
+
 pub fn list_records(conn: &Connection, query: &RangeQuery) -> Result<Vec<Record>> {
     let tables = existing_month_tables(conn)?;
     let mut out = Vec::new();
     for table in tables {
         let mut sql = format!(
             "SELECT id, group_id, group_name, group_months, from_id, to_id, amount_value, amount_divisor,
-                    currency_id, remark, traded_at FROM `{table}` WHERE 1=1"
+                    currency_id, preauth, remark, traded_at FROM `{table}` WHERE 1=1"
         );
         let mut conds: Vec<String> = Vec::new();
         let mut args: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -476,8 +652,9 @@ pub fn list_records(conn: &Connection, query: &RangeQuery) -> Result<Vec<Record>
                 to_id: r.get(5)?,
                 amount: read_money(r, 6)?,
                 currency_id: r.get(8)?,
-                remark: r.get(9)?,
-                traded_at: r.get(10)?,
+                remark: r.get(10)?,
+                traded_at: r.get(11)?,
+                preauth: r.get(9)?,
             })
         })?;
         for row in rows {
@@ -930,6 +1107,7 @@ mod tests {
             currency_id: 1,
             remark: Some("测试".into()),
             traded_at: "2026-08-14T10:30:00".into(),
+            preauth: false,
         }];
         let gid = add_group(&mut conn, "测试组", &recs).unwrap();
         assert!(gid > 0);
@@ -957,6 +1135,7 @@ mod tests {
             currency_id: 1,
             remark: None,
             traded_at: "2026-08-02T08:00:00".into(),
+            preauth: false,
         }];
         let err = add_group(&mut conn, "跨币种", &recs).unwrap_err();
         assert!(err.to_string().contains("跨币种"));
@@ -973,6 +1152,7 @@ mod tests {
             currency_id: 1,
             remark: None,
             traded_at: "2026-08-02T08:00:00".into(),
+            preauth: false,
         }];
         add_group(&mut conn, "测试组", &recs).unwrap();
         let stats = compute_month_stats(&conn, "2026-08").unwrap();
@@ -1121,6 +1301,7 @@ mod tests {
             currency_id: 1,
             remark: None,
             traded_at: traded_at.into(),
+            preauth: false,
         }
     }
 
@@ -1562,5 +1743,156 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// 验证预授权标记的落库与读取：写入 true 的记录读回仍为 true，
+    /// 未指定时为 false（默认不是预授权）。
+    #[test]
+    fn add_group_should_store_preauth_flag() {
+        let mut conn = setup();
+        let mut preauth_rec = rec(1, 2, Money::from(10), "2026-08-02T08:00:00");
+        preauth_rec.preauth = true;
+        add_group(&mut conn, "预授权组", &[preauth_rec]).unwrap();
+        add_group(
+            &mut conn,
+            "正式组",
+            &[rec(1, 2, Money::from(20), "2026-08-03T08:00:00")],
+        )
+        .unwrap();
+
+        let list = list_records(&conn, &RangeQuery::default()).unwrap();
+        assert_eq!(list.len(), 2);
+        let preauth = list.iter().find(|r| r.amount == Money::from(10)).unwrap();
+        let normal = list.iter().find(|r| r.amount == Money::from(20)).unwrap();
+        assert!(preauth.preauth);
+        assert!(!normal.preauth);
+        // 不相等断言：两条记录的预授权标记必须不同
+        assert_ne!(preauth.preauth, normal.preauth);
+    }
+
+    /// 验证同月编辑：记录 ID 不变，余额按「先冲销旧值、再应用新值」重算，
+    /// 备注与预授权标记同步更新。
+    #[test]
+    fn update_record_same_month_should_keep_id_and_rebalance() {
+        let mut conn = setup();
+        add_group(
+            &mut conn,
+            "测试组",
+            &[rec(1, 2, Money::from(100), "2026-08-10T08:00:00")],
+        )
+        .unwrap();
+        let rid = list_records(&conn, &RangeQuery::default()).unwrap()[0].id;
+
+        let mut updated = rec(1, 2, Money::from(60), "2026-08-12T09:00:00");
+        updated.remark = Some("改成 60".into());
+        updated.preauth = true;
+        let new_id = update_record(&mut conn, "2026-08", rid, &updated)
+            .unwrap()
+            .expect("记录存在，应更新成功");
+        assert_eq!(new_id, rid, "同月编辑不应改变记录 ID");
+
+        // 余额按新金额重算（不是叠加）
+        assert_eq!(balance_of(&conn, 1), Money::from(-60));
+        assert_eq!(balance_of(&conn, 2), Money::from(60));
+        let list = list_records(&conn, &RangeQuery::default()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].amount, Money::from(60));
+        assert_eq!(list[0].remark.as_deref(), Some("改成 60"));
+        assert!(list[0].preauth);
+        assert!(list[0].traded_at.starts_with("2026-08-12"));
+        // 不相等断言：余额不能保留旧值 -100
+        assert_ne!(balance_of(&conn, 1), Money::from(-100));
+    }
+
+    /// 验证跨月编辑：记录从旧月表迁移到目标月表，余额不变，
+    /// 组的月份集合按实际记录重新聚合（旧月不再有该组记录）。
+    #[test]
+    fn update_record_cross_month_should_move_record_between_tables() {
+        let mut conn = setup();
+        let gid = add_group(
+            &mut conn,
+            "测试组",
+            &[rec(1, 2, Money::from(100), "2026-08-10T08:00:00")],
+        )
+        .unwrap();
+        let rid = list_records(&conn, &RangeQuery::default()).unwrap()[0].id;
+
+        let moved = rec(1, 2, Money::from(100), "2026-09-05T08:00:00");
+        let new_id = update_record(&mut conn, "2026-08", rid, &moved)
+            .unwrap()
+            .expect("记录存在，应更新成功");
+        assert!(new_id > 0);
+
+        let list = list_records(&conn, &RangeQuery::default()).unwrap();
+        assert_eq!(list.len(), 1, "跨月编辑后应只有一条记录");
+        assert!(list[0].traded_at.starts_with("2026-09"));
+        assert_eq!(list[0].group_id, gid, "组归属保持不变");
+        // 组实例只剩 9 月：group_months 应被重新聚合
+        assert_eq!(list[0].group_months.as_deref(), Some("2026-09"));
+        // 余额不受月份迁移影响
+        assert_eq!(balance_of(&conn, 1), Money::from(-100));
+        assert_eq!(balance_of(&conn, 2), Money::from(100));
+        // 8 月表里不应残留该记录
+        let old_table = month_table_name("2026-08");
+        let left: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM `{old_table}`"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// 验证编辑不存在的记录返回 `None`（不报错、不产生副作用）。
+    #[test]
+    fn update_record_missing_should_return_none() {
+        let mut conn = setup();
+        add_group(
+            &mut conn,
+            "测试组",
+            &[rec(1, 2, Money::from(10), "2026-08-10T08:00:00")],
+        )
+        .unwrap();
+        let updated = rec(1, 2, Money::from(20), "2026-08-10T08:00:00");
+        assert!(
+            update_record(&mut conn, "2026-08", 9999, &updated)
+                .unwrap()
+                .is_none()
+        );
+        // 不相等断言：不能误改其他记录
+        assert_eq!(
+            list_records(&conn, &RangeQuery::default()).unwrap()[0].amount,
+            Money::from(10)
+        );
+    }
+
+    /// 验证预授权净影响：只统计 `preauth = 1` 的记录，转入为正、转出为负；
+    /// 「不含预授权余额 = 当前余额 − 该值」。
+    #[test]
+    fn preauth_delta_should_sum_only_preauth_records() {
+        let mut conn = setup();
+        let mut preauth_rec = rec(1, 2, Money::from(100), "2026-08-10T08:00:00");
+        preauth_rec.preauth = true;
+        add_group(&mut conn, "混合组", &[preauth_rec]).unwrap();
+        add_group(
+            &mut conn,
+            "正式组",
+            &[rec(1, 2, Money::from(50), "2026-08-11T08:00:00")],
+        )
+        .unwrap();
+
+        // 余额包含预授权：-150 / +150
+        assert_eq!(balance_of(&conn, 1), Money::from(-150));
+        assert_eq!(balance_of(&conn, 2), Money::from(150));
+        assert_eq!(preauth_delta(&conn, 1).unwrap(), Money::from(-100));
+        assert_eq!(preauth_delta(&conn, 2).unwrap(), Money::from(100));
+        // 不含预授权的余额 = -150 - (-100) = -50
+        let excluded = balance_of(&conn, 1)
+            .checked_sub(preauth_delta(&conn, 1).unwrap())
+            .unwrap();
+        assert_eq!(excluded, Money::from(-50));
+        // 无关对象没有预授权影响
+        assert_eq!(preauth_delta(&conn, 3).unwrap(), Money::ZERO);
+        // 不相等断言：含预授权与不含预授权必须不同
+        assert_ne!(balance_of(&conn, 1), excluded);
     }
 }

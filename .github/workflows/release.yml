@@ -283,7 +283,8 @@ jobs:
         run: find artifacts -type f | sort
 
       - name: 创建 Release 并上传产物
-        uses: softprops/action-gh-release@v2
+        # v3 系列运行在 Node 24（v2 使用 Node 20，GitHub Actions 已弃用）
+        uses: softprops/action-gh-release@v3.0.5
         with:
           tag_name: ${{ needs.meta.outputs.version }}
           name: ${{ needs.meta.outputs.version }}

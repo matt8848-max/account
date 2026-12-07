@@ -184,10 +184,12 @@ mod imp {
     }
 
     pub async fn run() -> Result<()> {
-        // 统一 rustls 加密提供者（ring）：HTTP/2（axum-server）与 HTTP/3（quinn）
+        // 统一 rustls 加密提供者（aws-lc-rs）：HTTP/2（axum-server）与 HTTP/3（quinn）
         // 必须使用同一个进程级默认提供者，否则 `ServerConfig::builder()` 会 panic。
+        // 选 aws-lc-rs 而不是 ring：rustls 0.23.48 起 ring 的 `default_provider`
+        // 已标记 deprecated（不支持后量子算法），且 aws-lc-rs 本就是 reqwest 的默认选择。
         // 已安装过时返回 Err，忽略即可。
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let Some(cli) = parse_args()? else {
             return Ok(());
@@ -209,6 +211,10 @@ mod imp {
 
         log::info!("记账计算端启动: {} (HTTP/{})", addr, cli.http_version);
         log::info!("API 版本: {}", api::API_VERSION);
+        log::info!(
+            "客户端令牌: 单客户端，有效期 {}s（滑动续期）",
+            account::server::auth::TOKEN_TTL.as_secs()
+        );
         log::info!("数据库版本: {db_ver}");
         log::info!("当前时间: {}", now_local());
 
@@ -233,6 +239,7 @@ mod imp {
         let state = AppState {
             conn: Arc::new(Mutex::new(conn)),
             shutdown: api::Shutdown::for_http2(shutdown_handle.clone()),
+            tokens: account::server::auth::TokenStore::new(),
         };
         let app = api::router(state);
 
@@ -256,6 +263,7 @@ mod imp {
         let state = AppState {
             conn: Arc::new(Mutex::new(conn)),
             shutdown: api::Shutdown::for_http3(),
+            tokens: account::server::auth::TokenStore::new(),
         };
         let shutdown = state.shutdown.clone();
         let app = api::router(state);

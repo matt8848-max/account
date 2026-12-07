@@ -1,8 +1,11 @@
-//! 客户端 HTTP 层与会话
+//! 客户端 HTTP 传输层与会话
 //!
 //! GPUI 的事件循环不是 Tokio，因此所有 `reqwest` 请求都在专用的 Tokio
 //! 运行时上执行，并且只从 `cx.background_spawn` 的后台任务里调用，
 //! 避免阻塞 UI 线程。
+//!
+//! 本模块只负责「怎么发请求」（客户端构建、错误映射、会话记录）；
+//! 令牌的申请/缓存/失效重试在 [`super::auth`] 里（页面统一调用 `auth::put/post`）。
 //!
 //! 支持两种协议：
 //! - [`HttpVersion::Http2`]：HTTPS + HTTP/2（服务端默认）
@@ -108,17 +111,53 @@ fn describe_reqwest_error(err: reqwest::Error) -> String {
     out
 }
 
-/// 发送 PUT/POST 请求并解析 JSON。
+/// 请求错误
 ///
-/// 非 2xx 时优先读取后端统一错误体 `{"error": "..."}`，否则返回状态码文本。
-pub fn request(
+/// - [`HttpError::Message`]：普通业务错误（后端 `{ "error": ... }` 的文本）；
+/// - [`HttpError::AuthLost`]：令牌缺失/失效且无法自动恢复，界面层应返回连接页。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpError {
+    /// 业务错误信息（可直接展示）
+    Message(String),
+    /// 令牌问题：需要重新连接
+    AuthLost(String),
+}
+
+impl HttpError {
+    /// 是否为令牌问题（界面层据此返回连接页）。
+    pub fn is_auth_lost(&self) -> bool {
+        matches!(self, Self::AuthLost(_))
+    }
+
+    /// 可展示的错误文本。
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Message(m) | Self::AuthLost(m) => m,
+        }
+    }
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// 发送 PUT/POST 请求并解析 JSON（传输层，不含令牌逻辑）。
+///
+/// `token` 为 `None` 时不带令牌头（仅申请令牌用）；非 2xx 时读取后端统一
+/// 错误体 `{ "error": "...", "code": "..." }`，`code = token_invalid` 映射为
+/// [`HttpError::AuthLost`]，其余为 [`HttpError::Message`]。
+pub(crate) fn send(
     method: &str,
     base: &str,
     path: &str,
     body: Option<Value>,
     version: HttpVersion,
-) -> Result<Value, String> {
+    token: Option<&str>,
+) -> Result<Value, HttpError> {
     let url = format!("{base}{path}");
+    let token = token.map(str::to_string);
     runtime().block_on(async move {
         // HTTP/3 客户端在构建时就会创建 QUIC endpoint，必须在 Tokio 运行时内构建。
         let client = client(version);
@@ -129,48 +168,36 @@ pub fn request(
         if let Some(body) = body {
             req = req.json(&body);
         }
+        if let Some(token) = token {
+            req = req.header(crate::server::auth::TOKEN_HEADER, token);
+        }
         // 仅设置 prior knowledge 还不够：reqwest 依据请求自身的 version 选择 H3 服务。
         if matches!(version, HttpVersion::Http3) {
             req = req.version(reqwest::Version::HTTP_3);
         }
-        let resp = req.send().await.map_err(describe_reqwest_error)?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| HttpError::Message(describe_reqwest_error(e)))?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| e.to_string())?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| HttpError::Message(e.to_string()))?;
         if status.as_u16() >= 400 {
             let err: Value = serde_json::from_str(&text)
                 .unwrap_or_else(|_| serde_json::json!({ "error": text }));
-            return Err(err["error"].as_str().unwrap_or("请求失败").to_string());
+            let message = err["error"].as_str().unwrap_or("请求失败").to_string();
+            // 令牌失效：交给令牌层重新申请后重试
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                && err["code"].as_str() == Some("token_invalid")
+            {
+                return Err(HttpError::AuthLost(message));
+            }
+            return Err(HttpError::Message(message));
         }
-        serde_json::from_str(&text).map_err(|e| format!("解析响应失败: {e}"))
+        serde_json::from_str(&text).map_err(|e| HttpError::Message(format!("解析响应失败: {e}")))
     })
-}
-
-/// PUT 请求（读类操作）。
-pub fn put(
-    base: &str,
-    path: &str,
-    body: Option<Value>,
-    version: HttpVersion,
-) -> Result<Value, String> {
-    request("PUT", base, path, body, version)
-}
-
-/// POST 请求（写类操作）。
-pub fn post(
-    base: &str,
-    path: &str,
-    body: Option<Value>,
-    version: HttpVersion,
-) -> Result<Value, String> {
-    request("POST", base, path, body, version)
-}
-
-/// 存活探测。
-pub fn ping(base: &str, version: HttpVersion) -> bool {
-    matches!(
-        put(base, "/api/live", Some(serde_json::json!({})), version),
-        Ok(v) if v["status"].as_str() == Some("ok")
-    )
 }
 
 /// GET 绝对 URL（GitHub Releases 等外部接口）。

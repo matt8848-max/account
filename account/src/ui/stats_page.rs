@@ -51,6 +51,8 @@ pub fn build_groups(
         name: String,
         currency: String,
         balance: Option<Money>,
+        /// 不含预授权记录的余额（后端 `balance_excluding_preauth` 行）
+        balance_excluding: Option<Money>,
         monthly: BTreeMap<String, (Option<Money>, Option<Money>)>,
     }
 
@@ -112,10 +114,14 @@ pub fn build_groups(
                 name: item.name.clone(),
                 currency: item.currency.clone(),
                 balance: None,
+                balance_excluding: None,
                 monthly: BTreeMap::new(),
             });
             match item.direction.as_str() {
                 "balance" => acc.balance = Some(item.amount.normalized()),
+                "balance_excluding_preauth" => {
+                    acc.balance_excluding = Some(item.amount.normalized());
+                }
                 "income" => {
                     let entry = acc
                         .monthly
@@ -165,6 +171,11 @@ pub fn build_groups(
             .or_else(|| current_balances.get(&acc.id).copied())
             .unwrap_or(Money::ZERO)
             .normalized();
+        // 不含预授权的余额由后端单独给出；缺失时（旧后端）退化为同一个值
+        let excluding = acc
+            .balance_excluding
+            .map(Money::normalized)
+            .unwrap_or(current);
 
         // 从当前余额向前连续倒推（覆盖没有交易的月份）
         let mut running = current;
@@ -219,6 +230,7 @@ pub fn build_groups(
             name: acc.name,
             currency: acc.currency,
             balance: current,
+            balance_excluding_preauth: excluding,
             monthly,
         });
     }
@@ -516,9 +528,21 @@ impl AccountApp {
                                     .child(format!("{} ({})", g.name, g.currency)),
                             )
                             .child(
-                                div()
-                                    .text_color(primary_color)
-                                    .child(format!("当前余额 {}", g.balance)),
+                                // 余额两个口径：含预授权（现有余额）/ 不含预授权
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .text_sm()
+                                    .child(
+                                        div()
+                                            .text_color(primary_color)
+                                            .child(format!("含预授权余额 {}", g.balance)),
+                                    )
+                                    .child(div().text_color(muted_color).child("·"))
+                                    .child(div().text_color(muted_color).child(format!(
+                                        "不含预授权余额 {}",
+                                        g.balance_excluding_preauth
+                                    ))),
                             ),
                     )
                     .child(header)
@@ -835,6 +859,7 @@ mod tests {
             currency_id: 1,
             balance: Money::ZERO,
             created_month: "2027-10".into(),
+            sort_order: 0,
         }];
         let stats = vec![ObjectStatView {
             month: "2027-11".into(),
@@ -846,5 +871,47 @@ mod tests {
         );
         // 不相等断言：结束月份不能误取创建月份
         assert_ne!(data_range(&stats, &cps).1, Some("2027-10".to_string()));
+    }
+
+    /// 验证两个余额口径：`balance` 含预授权、`balance_excluding_preauth` 不含；
+    /// 后端没给不含预授权的行时（旧后端）退化为同一个值。
+    #[test]
+    fn build_groups_should_carry_both_balance_values() {
+        let stats = vec![ObjectStatView {
+            month: "2026-08".into(),
+            objects: vec![
+                item(1, "income", 100, 1),
+                item(1, "balance", 100, 1),
+                item(1, "balance_excluding_preauth", 40, 1),
+            ],
+        }];
+        let groups = build_groups(
+            &stats,
+            &std::collections::HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(groups[0].balance, Money::from(100));
+        assert_eq!(groups[0].balance_excluding_preauth, Money::from(40));
+        // 不相等断言：两个口径不能混为一谈
+        assert_ne!(groups[0].balance, groups[0].balance_excluding_preauth);
+
+        // 缺少 balance_excluding_preauth 行：退化为含预授权余额
+        let stats = vec![ObjectStatView {
+            month: "2026-08".into(),
+            objects: vec![item(1, "balance", 70, 1)],
+        }];
+        let groups = build_groups(
+            &stats,
+            &std::collections::HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(groups[0].balance, Money::from(70));
+        assert_eq!(groups[0].balance_excluding_preauth, groups[0].balance);
     }
 }

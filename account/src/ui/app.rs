@@ -11,9 +11,10 @@ use super::app_state::{
     FlowView, ObjectStatView, Page, RecordView, SortOrder, TaskProgress, build_flows, now_str,
     shift_month,
 };
+use super::auth;
 use super::confirm::ConfirmAction;
 use super::date;
-use super::http::{self, HttpVersion};
+use super::http::{self, HttpError, HttpVersion};
 use super::update::{self, UpdateState};
 use crate::server::export::month_bounds;
 use crate::server::models::{Counterparty, Currency};
@@ -35,6 +36,8 @@ pub struct GroupDraftRow {
     pub amount: Entity<InputState>,
     pub remark: Entity<InputState>,
     pub traded_at: Entity<DatePickerState>,
+    /// 是否为预授权记录（默认 false，行内按钮切换）
+    pub preauth: bool,
 }
 
 /// 重命名目标（内联编辑）
@@ -42,6 +45,23 @@ pub struct GroupDraftRow {
 pub enum RenameTarget {
     Currency(i64),
     Counterparty(i64),
+}
+
+/// 单条记录编辑草稿（交易记录页的行内编辑态）
+///
+/// 与新建组的草稿行结构一致，只是编辑的是已存在的记录：
+/// `old_traded_at` 用于定位月表（跨月编辑会迁移记录）。
+pub struct RecordEditDraft {
+    pub id: i64,
+    /// 编辑前的交易时间（定位月表用）
+    pub old_traded_at: String,
+    pub from_id: i64,
+    pub to_id: i64,
+    pub currency_id: i64,
+    pub amount: Entity<InputState>,
+    pub remark: Entity<InputState>,
+    pub traded_at: Entity<DatePickerState>,
+    pub preauth: bool,
 }
 
 /// 客户端根视图。
@@ -67,6 +87,8 @@ pub struct AccountApp {
     pub(crate) records_order: SortOrder,
     pub(crate) new_group_name: Entity<InputState>,
     pub(crate) group_drafts: Vec<GroupDraftRow>,
+    /// 正在编辑的单条记录（`None` 表示没有记录处于编辑态）
+    pub(crate) record_edit: Option<RecordEditDraft>,
 
     pub(crate) new_currency_name: Entity<InputState>,
     pub(crate) new_cp_name: Entity<InputState>,
@@ -180,6 +202,7 @@ impl AccountApp {
             records_order: SortOrder::NewestFirst,
             new_group_name,
             group_drafts: Vec::new(),
+            record_edit: None,
             new_currency_name,
             new_cp_name,
             new_cp_currency: 0,
@@ -212,7 +235,7 @@ impl AccountApp {
                 log::info!("退出前关闭后端服务器: {base}");
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let _ = http::post(&base, "/api/close", Some(json!({})), version);
+                    let _ = auth::post(&base, "/api/close", Some(json!({})), version);
                     let _ = tx.send(());
                 });
                 if rx.recv_timeout(Duration::from_millis(1500)).is_err() {
@@ -270,11 +293,32 @@ impl AccountApp {
         self.live_at = "未探测".to_string();
         self.api_version = "未知".to_string();
         self.group_drafts.clear();
+        self.record_edit = None;
         self.stats_cp.clear();
         self.flows.clear();
         self.show_sankey = false;
         http::session::clear();
+        // 令牌与本次连接绑定：断开即作废，重连时重新申请
+        auth::clear();
         cx.notify();
+    }
+
+    /// 统一处理请求失败。
+    ///
+    /// - 业务错误：`前缀: 详情` 写入提示；
+    /// - 令牌问题（[`HttpError::AuthLost`]）：说明「无法继续通信」，
+    ///   断开并**返回连接页**，让用户重新连接（重新申请令牌）。
+    pub fn report(&mut self, cx: &mut Context<Self>, prefix: &str, err: HttpError) {
+        match err {
+            HttpError::Message(msg) => self.push_toast(cx, format!("{prefix}: {msg}")),
+            HttpError::AuthLost(msg) => {
+                log::warn!("{prefix}失败（令牌层）: {msg}");
+                self.disconnect(cx);
+                self.show_connect = true;
+                self.status_msg = format!("{msg}（已返回连接页）");
+                self.push_toast(cx, "令牌失效，已返回连接页，请重新连接");
+            }
+        }
     }
 
     /// 启动后台更新检测（阻塞请求放在后台线程）。
@@ -313,12 +357,24 @@ impl AccountApp {
                 if !connected || base.is_empty() {
                     continue;
                 }
-                let ok = cx
-                    .background_spawn(async move { http::ping(&base, version) })
+                let result = cx
+                    .background_spawn(async move { auth::ping(&base, version) })
                     .await;
                 this.update(cx, |this, cx| {
-                    this.live_ok = ok;
-                    this.live_at = now_str();
+                    match result {
+                        Ok(ok) => {
+                            this.live_ok = ok;
+                            this.live_at = now_str();
+                        }
+                        // 令牌无法恢复：说明无法继续通信，回到连接页
+                        Err(e) if e.is_auth_lost() => this.report(cx, "存活探测", e),
+                        Err(e) => {
+                            // 普通网络错误只标记失联，不打断当前编辑（避免 5 分钟一次弹提示）
+                            log::warn!("存活探测失败: {}", e.message());
+                            this.live_ok = false;
+                            this.live_at = now_str();
+                        }
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -339,7 +395,7 @@ impl AccountApp {
                 cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_spawn(async move {
-                            http::post(&base, "/api/close", Some(json!({})), version)
+                            auth::post(&base, "/api/close", Some(json!({})), version)
                         })
                         .await;
                     this.update(cx, |this, cx| {
@@ -349,7 +405,7 @@ impl AccountApp {
                                 this.status_msg = "服务器已关闭".to_string();
                                 this.push_toast(cx, "服务器已关闭");
                             }
-                            Err(e) => this.push_toast(cx, format!("关闭服务器失败: {e}")),
+                            Err(e) => this.report(cx, "关闭服务器失败", e),
                         }
                         cx.notify();
                     })
@@ -361,7 +417,7 @@ impl AccountApp {
                 cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_spawn(async move {
-                            http::post(
+                            auth::post(
                                 &base,
                                 "/api/currencies/delete",
                                 Some(json!({ "id": id })),
@@ -372,7 +428,7 @@ impl AccountApp {
                     this.update(cx, |this, cx| {
                         match result {
                             Ok(_) => this.currencies.retain(|c| c.id != id),
-                            Err(e) => this.push_toast(cx, format!("删除失败: {e}")),
+                            Err(e) => this.report(cx, "删除失败", e),
                         }
                         cx.notify();
                     })
@@ -384,7 +440,7 @@ impl AccountApp {
                 cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_spawn(async move {
-                            http::post(
+                            auth::post(
                                 &base,
                                 "/api/counterparties/delete",
                                 Some(json!({ "id": id })),
@@ -395,7 +451,7 @@ impl AccountApp {
                     this.update(cx, |this, cx| {
                         match result {
                             Ok(_) => this.counterparties.retain(|c| c.id != id),
-                            Err(e) => this.push_toast(cx, format!("删除失败: {e}")),
+                            Err(e) => this.report(cx, "删除失败", e),
                         }
                         cx.notify();
                     })
@@ -407,7 +463,7 @@ impl AccountApp {
                 cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_spawn(async move {
-                            http::post(
+                            auth::post(
                                 &base,
                                 "/api/records/delete",
                                 Some(json!({ "id": id, "traded_at": traded_at })),
@@ -421,7 +477,7 @@ impl AccountApp {
                                 this.records.retain(|r| r.id != id);
                                 this.refresh_counterparties(cx);
                             }
-                            Err(e) => this.push_toast(cx, format!("删除失败: {e}")),
+                            Err(e) => this.report(cx, "删除失败", e),
                         }
                         cx.notify();
                     })
@@ -434,7 +490,7 @@ impl AccountApp {
                 cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_spawn(async move {
-                            http::post(
+                            auth::post(
                                 &base,
                                 "/api/groups/delete",
                                 Some(json!({ "id": id, "group_months": group_months })),
@@ -451,7 +507,7 @@ impl AccountApp {
                                 });
                                 this.refresh_counterparties(cx);
                             }
-                            Err(e) => this.push_toast(cx, format!("删除组失败: {e}")),
+                            Err(e) => this.report(cx, "删除组失败", e),
                         }
                         cx.notify();
                     })
@@ -493,13 +549,17 @@ impl AccountApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    if !http::ping(&base, version) {
-                        return Err("连接失败：后端不可达，或需先信任自签名证书".to_string());
+                    // 令牌层：先申请令牌；拿不到说明已有客户端占用或后端不可达
+                    auth::acquire(&base, version)?;
+                    if !auth::ping(&base, version)? {
+                        return Err(HttpError::Message(
+                            "连接失败：后端不可达，或需先信任自签名证书".to_string(),
+                        ));
                     }
-                    let cps = http::put(&base, "/api/counterparties", None, version)?;
-                    let curs = http::put(&base, "/api/currencies", None, version)?;
-                    let ver = http::put(&base, "/api/version", None, version)?;
-                    Ok::<_, String>((cps, curs, ver))
+                    let cps = auth::put(&base, "/api/counterparties", None, version)?;
+                    let curs = auth::put(&base, "/api/currencies", None, version)?;
+                    let ver = auth::put(&base, "/api/version", None, version)?;
+                    Ok::<_, HttpError>((cps, curs, ver))
                 })
                 .await;
 
@@ -523,8 +583,11 @@ impl AccountApp {
                         this.refresh_records(cx);
                     }
                     Err(e) => {
-                        this.status_msg = e.clone();
-                        this.push_toast(cx, e);
+                        // 连接失败（含「已有其他客户端连接」）：留在连接页并说明原因
+                        let msg = e.message().to_string();
+                        this.status_msg = msg.clone();
+                        this.push_toast(cx, msg);
+                        this.show_connect = true;
                     }
                 }
                 cx.notify();
@@ -544,7 +607,7 @@ impl AccountApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(
-                    async move { http::put(&base, "/api/counterparties", None, version) },
+                    async move { auth::put(&base, "/api/counterparties", None, version) },
                 )
                 .await;
             this.update(cx, |this, cx| {
@@ -552,7 +615,7 @@ impl AccountApp {
                     Ok(v) => {
                         this.counterparties = serde_json::from_value(v).unwrap_or_default();
                     }
-                    Err(e) => this.push_toast(cx, format!("刷新交易对象失败: {e}")),
+                    Err(e) => this.report(cx, "刷新交易对象失败", e),
                 }
                 cx.notify();
             })
@@ -570,12 +633,12 @@ impl AccountApp {
         }
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { http::put(&base, "/api/currencies", None, version) })
+                .background_spawn(async move { auth::put(&base, "/api/currencies", None, version) })
                 .await;
             this.update(cx, |this, cx| {
                 match result {
                     Ok(v) => this.currencies = serde_json::from_value(v).unwrap_or_default(),
-                    Err(e) => this.push_toast(cx, format!("刷新货币失败: {e}")),
+                    Err(e) => this.report(cx, "刷新货币失败", e),
                 }
                 cx.notify();
             })
@@ -602,13 +665,13 @@ impl AccountApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(
-                    async move { http::put(&base, "/api/records", Some(body), version) },
+                    async move { auth::put(&base, "/api/records", Some(body), version) },
                 )
                 .await;
             this.update(cx, |this, cx| {
                 match result {
                     Ok(v) => this.records = serde_json::from_value(v).unwrap_or_default(),
-                    Err(e) => this.push_toast(cx, format!("查询失败: {e}")),
+                    Err(e) => this.report(cx, "查询失败", e),
                 }
                 cx.notify();
             })
@@ -642,7 +705,7 @@ impl AccountApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    http::put(&base, "/api/stats/objects", Some(body), version)
+                    auth::put(&base, "/api/stats/objects", Some(body), version)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -653,7 +716,7 @@ impl AccountApp {
                         this.flows.clear();
                         this.show_sankey = false;
                     }
-                    Err(e) => this.push_toast(cx, format!("统计失败: {e}")),
+                    Err(e) => this.report(cx, "统计失败", e),
                 }
                 cx.notify();
             })
@@ -681,7 +744,7 @@ impl AccountApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(
-                    async move { http::put(&base, "/api/records", Some(body), version) },
+                    async move { auth::put(&base, "/api/records", Some(body), version) },
                 )
                 .await;
             this.update(cx, |this, cx| {
@@ -695,7 +758,7 @@ impl AccountApp {
                             this.push_toast(cx, "所选范围内没有可绘制的流向");
                         }
                     }
-                    Err(e) => this.push_toast(cx, format!("画图失败: {e}")),
+                    Err(e) => this.report(cx, "画图失败", e),
                 }
                 cx.notify();
             })

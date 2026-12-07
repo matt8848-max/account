@@ -5,8 +5,8 @@
 
 use super::app::AccountApp;
 use super::app_state::{RecordView, TaskProgress};
+use super::auth;
 use super::date;
-use super::http;
 use super::stats_page::{build_groups, data_range};
 use crate::server::export::{
     Direction, ExportCardRow, ExportFlowRow, ExportRecord, ExportSheet, ExtraSheet,
@@ -101,7 +101,7 @@ impl AccountApp {
                 });
                 let request_base = base.clone();
                 let request = cx.background_spawn(async move {
-                    http::put(&request_base, "/api/records/object", Some(body), version)
+                    auth::put(&request_base, "/api/records/object", Some(body), version)
                 });
                 let result = request.await;
                 let views: Vec<RecordView> = match result {
@@ -109,7 +109,7 @@ impl AccountApp {
                     Err(e) => {
                         this.update(cx, |this, cx| {
                             this.task = None;
-                            this.push_toast(cx, format!("导出失败: {e}"));
+                            this.report(cx, "导出失败", e);
                             cx.notify();
                         })
                         .ok();

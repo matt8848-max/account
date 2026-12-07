@@ -4,14 +4,18 @@
 //! - 交易时间 / 查询起止：日期 + 时间（分钟精度），显示 `%Y-%m-%d %H:%M`
 //! - 统计月份：显示 `%Y-%m`（选择任意日期后取年月）
 //!
-//! 本模块只做状态创建、读取与格式转换；渲染由各页面直接使用 `DatePicker`。
+//! gpui-kit 0.12 的 `DatePicker` 改用 `jiff` 的时间类型，
+//! 而项目其余部分（数据库字符串、`chrono::Local` 等）仍用 chrono，
+//! 因此这里集中做 **chrono ↔ jiff** 转换：页面只看到 `NaiveDateTime`，
+//! jiff 细节不外泄。本模块只做状态创建、读取与格式转换；渲染由各页面直接使用 `DatePicker`。
 
 use super::app::AccountApp;
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike as _};
+use chrono::{Datelike as _, NaiveDate, NaiveDateTime, Timelike as _};
 use gpui_kit::AppContext as _;
 use gpui_kit::component::date_picker::{DatePickerState, DateTime as PickerDate};
 use gpui_kit::component::time_field::TimePrecision;
 use gpui_kit::{Context, Entity, Window};
+use jiff::civil::DateTime as JiffDateTime;
 
 /// 日期时间显示格式（DatePicker 输入框）。
 pub const DATETIME_FORMAT: &str = "%Y-%m-%d %H:%M";
@@ -19,6 +23,33 @@ pub const DATETIME_FORMAT: &str = "%Y-%m-%d %H:%M";
 pub const MONTH_FORMAT: &str = "%Y-%m";
 /// 提交给后端的 ISO 时间格式。
 pub const API_DATETIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S";
+
+/// chrono 时间 → jiff 时间（越界返回 `None`，不会 panic）。
+fn to_jiff(dt: NaiveDateTime) -> Option<JiffDateTime> {
+    JiffDateTime::new(
+        dt.year() as i16,
+        dt.month() as i8,
+        dt.day() as i8,
+        dt.hour() as i8,
+        dt.minute() as i8,
+        dt.second() as i8,
+        dt.nanosecond() as i32,
+    )
+    .ok()
+}
+
+/// jiff 时间 → chrono 时间（越界返回 `None`）。
+fn from_jiff(dt: JiffDateTime) -> Option<NaiveDateTime> {
+    let date = dt.date();
+    let time = dt.time();
+    NaiveDate::from_ymd_opt(date.year() as i32, date.month() as u32, date.day() as u32)?
+        .and_hms_nano_opt(
+            time.hour() as u32,
+            time.minute() as u32,
+            time.second() as u32,
+            time.subsec_nanosecond() as u32,
+        )
+}
 
 /// 创建日期时间选择器（分钟精度）。
 pub fn new_datetime_picker(
@@ -30,8 +61,8 @@ pub fn new_datetime_picker(
         let mut state = DatePickerState::new(window, cx)
             .time_precision(TimePrecision::Minute)
             .date_format(DATETIME_FORMAT)
-            .default_time(NaiveTime::from_hms_opt(0, 0, 0).expect("合法时间"));
-        if let Some(dt) = default {
+            .default_time(jiff::civil::time(0, 0, 0, 0));
+        if let Some(dt) = default.and_then(to_jiff) {
             state.set_date_time(dt, window, cx);
         }
         state
@@ -47,7 +78,9 @@ pub fn new_month_picker(
     cx.new(|cx| {
         let mut state = DatePickerState::new(window, cx).date_format(MONTH_FORMAT);
         if let Some(date) = default {
-            state.set_date(date, window, cx);
+            let jiff_date =
+                jiff::civil::date(date.year() as i16, date.month() as i8, date.day() as i8);
+            state.set_date(jiff_date, window, cx);
         }
         state
     })
@@ -56,8 +89,22 @@ pub fn new_month_picker(
 /// 读取选择器中的日期时间；未选择返回 None。
 pub fn picker_datetime(state: &DatePickerState) -> Option<NaiveDateTime> {
     match state.date_time() {
-        PickerDate::Single(Some(dt)) => Some(dt),
+        PickerDate::Single(Some(dt)) => from_jiff(dt),
         _ => None,
+    }
+}
+
+/// 把 chrono 时间写回选择器（越界时忽略，保持原值）。
+///
+/// 页面不直接接触 jiff：需要回填时间时统一走这里。
+pub fn set_picker_datetime(
+    state: &mut DatePickerState,
+    dt: NaiveDateTime,
+    window: &mut Window,
+    cx: &mut Context<DatePickerState>,
+) {
+    if let Some(jiff_dt) = to_jiff(dt) {
+        state.set_date_time(jiff_dt, window, cx);
     }
 }
 
@@ -138,5 +185,19 @@ mod tests {
         assert_eq!(dt.format(MONTH_FORMAT).to_string(), "2026-01");
         // 不相等断言：不能包含日
         assert_ne!(dt.format(MONTH_FORMAT).to_string(), "2026-01-31");
+    }
+
+    /// 验证 chrono ↔ jiff 转换可往返（DatePicker 用 jiff，项目其余用 chrono）。
+    #[test]
+    fn jiff_chrono_conversion_should_roundtrip() {
+        let dt = NaiveDate::from_ymd_opt(2026, 11, 17)
+            .unwrap()
+            .and_hms_opt(20, 5, 0)
+            .unwrap();
+        let jiff_dt = to_jiff(dt).expect("合法时间应可转换为 jiff");
+        assert_eq!(from_jiff(jiff_dt), Some(dt));
+        // 不相等断言：转换不能丢分钟，也不能变成相邻分钟
+        assert_ne!(from_jiff(jiff_dt), Some(dt - chrono::Duration::minutes(1)));
+        assert_ne!(from_jiff(jiff_dt), Some(dt + chrono::Duration::minutes(1)));
     }
 }

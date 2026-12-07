@@ -6,8 +6,8 @@
 use gpui_kit::AppContext as _;
 
 fn main() {
-    // 统一 rustls provider（HTTP/3 客户端与 GPUI / reqwest 共用）
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // 统一 rustls 加密提供者（aws-lc-rs；HTTP/3 客户端与 GPUI / reqwest 共用）
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // 客户端日志：RUST_LOG 可覆盖。
     //
     // 单独把 `gpui::window::a11y` 的 info 日志压到 warn：gpui-kit 0.10 的
