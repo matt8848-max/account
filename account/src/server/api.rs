@@ -17,7 +17,7 @@ use crate::server::db::month;
 use crate::server::models::{
     Counterparty, CounterpartyMonthlyQuery, CounterpartySubmit, Currency, CurrencySubmit,
     DeleteRequest, GroupSubmit, Money, MonthQuery, ObjectStatsQuery, RangeQuery, Record,
-    RecordSubmit, RecordUpdate, RenameRequest,
+    RecordUpdate, RenameRequest,
 };
 use anyhow::Result as AnyhowResult;
 use axum::{
@@ -34,8 +34,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// API 当前版本（v3：新增令牌层与记录编辑接口）
-pub const API_VERSION: i64 = 3;
+/// API 当前版本（v4：`/api/records/update` 响应新增 `group_id`；
+/// 移除客户端从未使用的 `POST /api/groups/{group_id}/records`）。
+pub const API_VERSION: i64 = 4;
 
 /// 协议无关的服务器关闭句柄。
 ///
@@ -143,7 +144,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/currencies", post(add_currency))
         .route("/api/counterparties", post(add_counterparty))
         .route("/api/groups", post(add_group))
-        .route("/api/groups/{group_id}/records", post(add_record))
         // 改（POST）
         .route("/api/currencies/rename", post(rename_currency))
         .route("/api/counterparties/rename", post(rename_counterparty))
@@ -262,8 +262,7 @@ async fn help() -> Response {
         "create": {
             "POST /api/currencies": "添加货币",
             "POST /api/counterparties": "添加交易对象",
-            "POST /api/groups": "添加一个组（含组内多条记录）",
-            "POST /api/groups/{group_id}/records": "往组内添加一条记录"
+            "POST /api/groups": "添加一个组（含组内多条记录）"
         },
         "update": {
             "POST /api/currencies/rename": "重命名货币",
@@ -411,35 +410,12 @@ async fn add_group(
     Ok(ok_json(json!({ "id": group_id, "name": name })))
 }
 
-/// POST /api/groups/{group_id}/records — 往组内添加一条记录
-///
-/// 请求体为 `RecordSubmit` 字段 + 可选 `group_months`（该组当前包含的月份，
-/// 逗号分隔，用于定位组实例；新方案下同 group_id 可在不同月份的组间复用）。
-async fn add_record(
-    State(state): State<AppState>,
-    axum::extract::Path(group_id): axum::extract::Path<i64>,
-    Json(req): Json<serde_json::Value>,
-) -> Result<Response, ApiError> {
-    let mut c = conn(&state)?;
-    let traded_at = req["traded_at"]
-        .as_str()
-        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "缺少 traded_at".into()))?;
-    let month = month::month_of(traded_at).to_string();
-    let group_months = req
-        .get("group_months")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let rec: RecordSubmit = serde_json::from_value(req.clone())
-        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "记录格式不正确".into()))?;
-    let id = month::add_record(&mut c, &month, group_id, group_months.as_deref(), &rec)?;
-    log::info!("添加记录: id={id}, group_id={group_id}");
-    Ok(ok_json(json!({ "id": id, "group_id": group_id })))
-}
-
 /// POST /api/records/update — 编辑一条记录
 ///
 /// 请求体为 [`RecordUpdate`]：`traded_at` 是**编辑前**的交易时间（定位月表），
-/// `record` 是新内容；跨月编辑会让记录换个 ID（各月表自增独立）。
+/// `record` 是新内容；跨月编辑会让记录换个 ID（各月表自增独立），
+/// 若记录迁入的新月份已有同号的其他组，整组会重新分配 `group_id`，
+/// 因此响应里的 `group_id` 可能与请求前不同。
 async fn update_record(
     State(state): State<AppState>,
     Json(req): Json<RecordUpdate>,
@@ -447,9 +423,11 @@ async fn update_record(
     let mut c = conn(&state)?;
     let month = month::month_of(&req.traded_at).to_string();
     match month::update_record(&mut c, &month, req.id, &req.record)? {
-        Some(id) => {
-            log::info!("编辑记录: id={id}, month={month}");
-            Ok(ok_json(json!({ "updated": true, "id": id })))
+        Some((id, group_id)) => {
+            log::info!("编辑记录: id={id}, group_id={group_id}, month={month}");
+            Ok(ok_json(
+                json!({ "updated": true, "id": id, "group_id": group_id }),
+            ))
         }
         None => Err(ApiError(StatusCode::NOT_FOUND, "记录不存在".into())),
     }

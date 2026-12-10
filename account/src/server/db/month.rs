@@ -15,7 +15,7 @@ use super::{
 
 /// 按一条记录联动余额与对象月度明细：转出方减少、转入方增加。
 ///
-/// 必须在事务内调用（`add_group` / `add_record` 已开启事务），
+/// 必须在事务内调用（`add_group` / `update_record` 已开启事务），
 /// 保证月表记录、余额、月度明细三者要么一起成功、要么一起回滚。
 fn apply_record(conn: &Connection, rec: &RecordSubmit) -> Result<()> {
     let amount = rec.amount;
@@ -103,7 +103,7 @@ pub fn validate_positive_amount(amount: &Money) -> Result<()> {
 /// 组内每条记录根据其 `traded_at` 所属月份写入对应月表。
 /// **组 ID 从该组涉及的月份表中取最小未使用的正整数**，
 /// 避免跨月组导致的组 ID 虚高；同 group_id 允许在不同月份的组间复用
-/// （group_months 不重叠，删除/加记录时按月份定位，互不影响）。
+/// （group_months 不重叠，删除组时按月份定位，互不影响）。
 pub fn add_group(conn: &mut Connection, name: &str, records: &[RecordSubmit]) -> Result<i64> {
     validate_group_name(name)?;
     if records.is_empty() {
@@ -122,27 +122,17 @@ pub fn add_group(conn: &mut Connection, name: &str, records: &[RecordSubmit]) ->
         .map(|r| month_of(&r.traded_at).to_string())
         .collect();
 
+    // 涉及月份表先建好（即使本组暂不写入该月，也保证同月内后续分配一致）
+    for m in &months {
+        ensure_month_table(&tx, m)?;
+    }
+
     // 候选组 ID：该组涉及月份表中**第一个未被使用的正整数**。
     // 不用 `MAX(group_id)+1`——跨月组会跳过涉及月表中未使用的小 ID，
     // 导致组 ID 虚高（如本可用 3，却因其他月份历史大 ID 顺延到 22）。
     // 同 group_id 允许在不同月份的组间复用：只要 group_months 不重叠，
-    // 删除/加记录时按月份定位即可互不影响。
-    let group_id = {
-        let mut used_ids: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
-        for m in &months {
-            let table = ensure_month_table(&tx, m)?;
-            let mut stmt = tx.prepare(&format!("SELECT DISTINCT group_id FROM `{table}`"))?;
-            let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-            for row in rows {
-                used_ids.insert(row?);
-            }
-        }
-        let mut candidate = 1i64;
-        while used_ids.contains(&candidate) {
-            candidate += 1;
-        }
-        candidate
-    };
+    // 删除组时按月份定位即可互不影响。
+    let group_id = pick_free_group_id(&tx, None, &months)?;
 
     // 组包含的月份集合，逗号分隔（如 `2026-08,2026-09`），冗余写入该组每行
     let group_months = months.iter().cloned().collect::<Vec<_>>().join(",");
@@ -203,91 +193,6 @@ pub fn add_group(conn: &mut Connection, name: &str, records: &[RecordSubmit]) ->
     touch_counterparties(&tx, &touched)?;
     tx.commit().context("提交事务失败")?;
     Ok(group_id)
-}
-
-/// 往已存在的组内添加一条记录
-///
-/// `group_months` 为该组当前包含的月份（逗号分隔，用于定位组实例）；
-/// 新方案下不同月份的组可复用相同 group_id，因此必须按月份定位。
-/// 未传时从目标月份表已有记录中推导（组已在该月有记录）。
-/// 添加后重新计算该组包含的月份，并回写该组各条记录的 `group_months` 列。
-pub fn add_record(
-    conn: &mut Connection,
-    month: &str,
-    group_id: i64,
-    group_months: Option<&str>,
-    rec: &RecordSubmit,
-) -> Result<i64> {
-    validate_remark(&rec.remark)?;
-    validate_positive_amount(&rec.amount)?;
-    let tx = conn.transaction().context("开启事务失败")?;
-    let table = ensure_month_table(&tx, month)?;
-    // 从已有记录中取组名（无则 NULL）
-    let group_name: Option<String> = tx
-        .query_row(
-            &format!("SELECT group_name FROM `{table}` WHERE group_id = ?1 LIMIT 1"),
-            [group_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(None);
-
-    // 组当前月份集合：优先用调用方传入的 group_months 定位组实例；
-    // 未传时从目标月份表已有记录中推导（若该组已在该月有记录）
-    let mut months: std::collections::BTreeSet<String> = group_months
-        .map(|gm| gm.split(',').map(|s| s.trim().to_string()).collect())
-        .unwrap_or_else(|| {
-            tx.query_row(
-                &format!("SELECT group_months FROM `{table}` WHERE group_id = ?1 LIMIT 1"),
-                [group_id],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .ok()
-            .flatten()
-            .map(|gm| gm.split(',').map(|s| s.trim().to_string()).collect())
-            .unwrap_or_default()
-        });
-    months.insert(month.to_string());
-    let joined = months.iter().cloned().collect::<Vec<_>>().join(",");
-    let (amount_value, amount_divisor) = money_to_text(rec.amount);
-
-    tx.execute(
-        &format!(
-            "INSERT INTO `{table}`
-             (group_id, group_name, group_months, from_id, to_id, amount_value, amount_divisor, currency_id, preauth, remark, traded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
-        ),
-        params![
-            group_id,
-            group_name,
-            joined,
-            rec.from_id,
-            rec.to_id,
-            amount_value,
-            amount_divisor,
-            rec.currency_id,
-            rec.preauth,
-            rec.remark,
-            rec.traded_at
-        ],
-    )
-    .with_context(|| format!("插入月表 `{table}` 记录失败"))?;
-    // 余额 + 对象月度明细联动
-    apply_record(&tx, rec)?;
-    // 回写该组所有涉及月份表中的 group_months（含新月份）
-    for m in &months {
-        let t = month_table_name(m);
-        if !table_exists(&tx, &t)? {
-            continue;
-        }
-        tx.execute(
-            &format!("UPDATE `{t}` SET group_months = ?1 WHERE group_id = ?2"),
-            params![joined, group_id],
-        )?;
-    }
-    touch_counterparties(&tx, &[rec.from_id, rec.to_id])?;
-    let id = tx.last_insert_rowid();
-    tx.commit().context("提交事务失败")?;
-    Ok(id)
 }
 
 /// 删除一个组及其全部记录。
@@ -452,20 +357,24 @@ pub fn delete_record(conn: &mut Connection, month: &str, record_id: i64) -> Resu
 
 /// 编辑单条记录。
 ///
-/// 一次事务内联动：月表行、交易对象余额、对象月度明细、组月份集合。
+/// 一次事务内联动：月表行、交易对象余额、对象月度明细、组月份集合与组号。
 /// - **同月编辑**：原地 `UPDATE`（记录 ID 不变）；
 /// - **跨月编辑**：从原月表删除、在目标月表重建（各月表自增主键独立，
-///   因此记录 ID 会变），组归属 `group_id` / `group_name` 保持不变；
+///   因此记录 ID 会变），组名 `group_name` 保持不变；
+/// - **组号**：`group_id` 只在「该组涉及的月表」内唯一（见 [`add_group`]）。
+///   跨月后若组扩展到**原本没有记录的新月份**，且该月已存在同号的其他组，
+///   则整组重新分配 `group_id`（见 [`pick_free_group_id`]），否则沿用旧号；
 /// - `preauth` 可随时切换（正式交易 ↔ 预授权），余额与统计口径不变。
 ///
 /// `month` 是**编辑前**记录所在月份（调用方由旧 `traded_at` 得出）。
-/// 返回新记录 ID；记录不存在时返回 `Ok(None)`。
+/// 返回 `(记录 ID, 组 ID)`（跨月时记录 ID 会变，组 ID 仅在撞号时变）；
+/// 记录不存在时返回 `Ok(None)`。
 pub fn update_record(
     conn: &mut Connection,
     month: &str,
     record_id: i64,
     rec: &RecordSubmit,
-) -> Result<Option<i64>> {
+) -> Result<Option<(i64, i64)>> {
     validate_remark(&rec.remark)?;
     validate_positive_amount(&rec.amount)?;
     validate_no_cross_currency(conn, std::slice::from_ref(rec))?;
@@ -518,7 +427,33 @@ pub fn update_record(
     if months.is_empty() {
         months.insert(month.to_string());
     }
+    // 换号前后的「本组实例月份集合」，用于区分本组自己的行与其他组的行
+    let old_months = months.clone();
     months.insert(new_month.clone());
+
+    // 跨月后组若扩展到「原本没有记录的新月份」，该月可能已存在同号的其他组
+    // （group_id 只在组涉及的月表内唯一，允许跨不重叠月份复用）。
+    // 不换号会让两组在该月无法区分：refresh_group_months 的 `WHERE group_id = ?`
+    // 会覆盖另一组的 group_months，删组/加记录也会按 (group_id, 月份) 误伤另一组。
+    let mut group_id = group_id;
+    if new_month != month
+        && !old_months.contains(&new_month)
+        && month_table_has_group(&tx, &new_month, group_id)?
+    {
+        let candidate = pick_free_group_id(&tx, Some((group_id, &old_months)), &months)?;
+        // 只改「本组实例」所在的旧月份表：目标月里同号的行属于另一组，绝不能动。
+        for m in &old_months {
+            let table = month_table_name(m);
+            if !table_exists(&tx, &table)? {
+                continue;
+            }
+            tx.execute(
+                &format!("UPDATE `{table}` SET group_id = ?1 WHERE group_id = ?2"),
+                params![candidate, group_id],
+            )?;
+        }
+        group_id = candidate;
+    }
 
     let new_id = if new_month == month {
         // 同月：原地更新
@@ -543,7 +478,8 @@ pub fn update_record(
         )?;
         record_id
     } else {
-        // 跨月：删除旧行，在目标月表重建（沿用组归属）
+        // 跨月：删除旧行，在目标月表重建
+        // （组名沿用旧行；组号若与目标月既有组撞号，已在上方整组换号）
         tx.execute(
             &format!("DELETE FROM `{old_table}` WHERE id = ?1"),
             [record_id],
@@ -575,13 +511,14 @@ pub fn update_record(
 
     // 应用新记录（余额 + 月度明细）
     apply_record(&tx, rec)?;
-    // 组月份集合可能变化：跨月时旧月可能已无记录、新月可能新增
+    // 组月份集合可能变化：跨月时旧月可能已无记录、新月可能新增。
+    // 用最终组号（撞号时已换号）聚合，避免把别的组的行一起改掉。
     refresh_group_months(&tx, group_id, &months)?;
     // 修改也算一次访问：推进涉及的交易对象排序计数
     touch_counterparties(&tx, &[old_from, old_to, rec.from_id, rec.to_id])?;
 
     tx.commit().context("提交事务失败")?;
-    Ok(Some(new_id))
+    Ok(Some((new_id, group_id)))
 }
 
 /// 某个交易对象上「预授权」记录对余额的净影响（转入为正、转出为负）。
@@ -669,7 +606,7 @@ pub fn list_records(conn: &Connection, query: &RangeQuery) -> Result<Vec<Record>
 /// `old_months` 为该组当前已知的月份集合（用于定位组实例，禁止全局扫描——
 /// 新方案下同 group_id 可在不同月份复用）。聚合后回写新月份集合。
 ///
-/// 该函数供 `add_record`/`delete_record` 在变更记录后调用，
+/// 该函数供 `update_record`/`delete_record` 在变更记录后调用，
 /// 保证 `group_months` 始终与真实记录一致。
 fn refresh_group_months(
     conn: &Connection,
@@ -707,6 +644,59 @@ fn refresh_group_months(
         )?;
     }
     Ok(())
+}
+
+/// 目标月表里是否已存在指定组号的记录（月表不存在视为没有）。
+fn month_table_has_group(conn: &Connection, month: &str, group_id: i64) -> Result<bool> {
+    let table = month_table_name(month);
+    if !table_exists(conn, &table)? {
+        return Ok(false);
+    }
+    let exists: bool = conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM `{table}` WHERE group_id = ?1)"),
+        [group_id],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
+/// 在 `months` 覆盖的已存在月表中，取**最小的未被占用的正整数组号**。
+///
+/// 这是组号分配的唯一实现，`add_group`（新建组）与 `update_record`
+/// （跨月撞号后整组换号）共用，保证两处规则一致。
+///
+/// `own` 表示「正在改号的组」：
+/// - `None`：新建组，所有月表的组号都算已占用；
+/// - `Some((旧组号, 旧月份集合))`：旧月份集合里属于该组自己的行不计入已用集合
+///   （它们即将换号），而 `months` 中其它月份（如迁移目标月）的同号行属于
+///   别的组，必须计入，否则换号后仍会撞号。
+fn pick_free_group_id(
+    conn: &Connection,
+    own: Option<(i64, &std::collections::BTreeSet<String>)>,
+    months: &std::collections::BTreeSet<String>,
+) -> Result<i64> {
+    let mut used: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+    for m in months {
+        let table = month_table_name(m);
+        if !table_exists(conn, &table)? {
+            continue;
+        }
+        let mut stmt = conn.prepare(&format!("SELECT DISTINCT group_id FROM `{table}`"))?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        for row in rows {
+            let gid = row?;
+            // 本组实例自己的行即将换号，不占用候选号
+            if own.is_some_and(|(own_gid, own_months)| gid == own_gid && own_months.contains(m)) {
+                continue;
+            }
+            used.insert(gid);
+        }
+    }
+    let mut candidate = 1i64;
+    while used.contains(&candidate) {
+        candidate += 1;
+    }
+    Ok(candidate)
 }
 
 /// 校验一个组提交的记录来源（供 API 层调用，跨币种转账拒绝在 add_group 内进行）
@@ -1318,25 +1308,6 @@ mod tests {
     }
 
     #[test]
-    fn add_record_updates_balances() {
-        let mut conn = setup();
-        let recs = vec![rec(1, 2, Money::from(50), "2026-08-14T10:30:00")];
-        let gid = add_group(&mut conn, "测试组", &recs).unwrap();
-        // 往组内追加一条反向记录
-        add_record(
-            &mut conn,
-            "2026-08",
-            gid,
-            Some("2026-08"),
-            &rec(2, 1, Money::from(30), "2026-08-20T12:00:00"),
-        )
-        .unwrap();
-        // 微信: -50 + 30 = -20；银行卡: +50 - 30 = +20
-        assert_eq!(balance_of(&conn, 1), Money::from(-20));
-        assert_eq!(balance_of(&conn, 2), Money::from(20));
-    }
-
-    #[test]
     fn delete_record_restores_balances() {
         let mut conn = setup();
         let recs = vec![rec(1, 2, Money::from(100), "2026-08-14T10:30:00")];
@@ -1598,32 +1569,6 @@ mod tests {
         }
     }
 
-    /// 验证往组内追加跨月记录后，group_months 自动更新为包含新月份
-    #[test]
-    fn group_months_refreshed_on_add_record() {
-        let mut conn = setup();
-        let gid = add_group(
-            &mut conn,
-            "八月组",
-            &[rec(1, 2, Money::from(10), "2026-08-10T08:00:00")],
-        )
-        .unwrap();
-        // 追加 9 月记录
-        add_record(
-            &mut conn,
-            "2026-09",
-            gid,
-            Some("2026-08"),
-            &rec(1, 2, Money::from(5), "2026-09-05T08:00:00"),
-        )
-        .unwrap();
-
-        let list = list_records(&conn, &RangeQuery::default()).unwrap();
-        for r in list.iter().filter(|r| r.group_id == gid) {
-            assert_eq!(r.group_months.as_deref(), Some("2026-08,2026-09"));
-        }
-    }
-
     /// 验证删除某月记录后，group_months 自动缩水为剩余月份
     #[test]
     fn group_months_refreshed_on_delete_record() {
@@ -1786,10 +1731,11 @@ mod tests {
         let mut updated = rec(1, 2, Money::from(60), "2026-08-12T09:00:00");
         updated.remark = Some("改成 60".into());
         updated.preauth = true;
-        let new_id = update_record(&mut conn, "2026-08", rid, &updated)
+        let (new_id, new_gid) = update_record(&mut conn, "2026-08", rid, &updated)
             .unwrap()
             .expect("记录存在，应更新成功");
         assert_eq!(new_id, rid, "同月编辑不应改变记录 ID");
+        assert_eq!(new_gid, 1, "同月编辑不应改变组号");
 
         // 余额按新金额重算（不是叠加）
         assert_eq!(balance_of(&conn, 1), Money::from(-60));
@@ -1818,10 +1764,11 @@ mod tests {
         let rid = list_records(&conn, &RangeQuery::default()).unwrap()[0].id;
 
         let moved = rec(1, 2, Money::from(100), "2026-09-05T08:00:00");
-        let new_id = update_record(&mut conn, "2026-08", rid, &moved)
+        let (new_id, new_gid) = update_record(&mut conn, "2026-08", rid, &moved)
             .unwrap()
             .expect("记录存在，应更新成功");
         assert!(new_id > 0);
+        assert_eq!(new_gid, gid, "目标月没有同号组时沿用旧组号");
 
         let list = list_records(&conn, &RangeQuery::default()).unwrap();
         assert_eq!(list.len(), 1, "跨月编辑后应只有一条记录");
@@ -1840,6 +1787,295 @@ mod tests {
             })
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    /// 验证跨月编辑撞号：group_id 只在组涉及的月表内唯一（可跨不重叠月份复用），
+    /// 记录迁入的新月份若已有同号的其他组，必须**整组换号**，
+    /// 否则 refresh_group_months 的 `WHERE group_id = ?` 会污染另一组的
+    /// group_months，删组也会按 (group_id, 月份) 误删两组。
+    #[test]
+    fn update_record_cross_month_should_renumber_group_on_collision() {
+        let mut conn = setup();
+        // 8 月组 A：8 月表空 → gid=1
+        let ga = add_group(
+            &mut conn,
+            "八月组A",
+            &[rec(1, 2, Money::from(10), "2026-08-01T08:00:00")],
+        )
+        .unwrap();
+        assert_eq!(ga, 1);
+        // 9、10 月组 B：两表都空 → 也分配到 gid=1（跨不重叠月份复用同号）
+        let gb = add_group(
+            &mut conn,
+            "九十月组B",
+            &[
+                rec(1, 2, Money::from(20), "2026-09-01T08:00:00"),
+                rec(1, 2, Money::from(30), "2026-10-01T08:00:00"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(gb, ga, "两个组月份不重叠，允许同号");
+
+        let list = list_records(&conn, &RangeQuery::default()).unwrap();
+        let a_id = list
+            .iter()
+            .find(|r| r.traded_at.starts_with("2026-08"))
+            .expect("应有 8 月记录")
+            .id;
+
+        // 把组 A 的记录改到 9 月 → 与组 B 撞号，必须换号
+        let moved = rec(1, 2, Money::from(10), "2026-09-10T08:00:00");
+        let (new_id, new_gid) = update_record(&mut conn, "2026-08", a_id, &moved)
+            .unwrap()
+            .expect("记录存在，应更新成功");
+        assert_ne!(new_gid, gb, "与 9 月组 B 撞号，组 A 必须换号");
+
+        let list = list_records(&conn, &RangeQuery::default()).unwrap();
+        // 组 B 未被污染：组号、组名、月份集合都保持原样
+        // （不换号时 refresh_group_months 会把 B 的 9 月行改成 A 的月份集合，
+        //   使 B 跨月的两行 group_months 不一致 → 删组只删一半）
+        let b_rows: Vec<_> = list.iter().filter(|r| r.group_id == gb).collect();
+        assert_eq!(b_rows.len(), 2, "组 B 的两条记录都应保留");
+        for r in &b_rows {
+            assert_eq!(r.group_name.as_deref(), Some("九十月组B"));
+            assert_eq!(
+                r.group_months.as_deref(),
+                Some("2026-09,2026-10"),
+                "组 B 的月份集合不得被组 A 覆盖"
+            );
+        }
+        // 组 A 的记录换成新号，组名不变、月份集合只剩 9 月
+        let a = list
+            .iter()
+            .find(|r| r.id == new_id)
+            .expect("组 A 记录已迁移");
+        assert_eq!(a.group_id, new_gid);
+        assert_eq!(a.group_name.as_deref(), Some("八月组A"));
+        assert_eq!(a.group_months.as_deref(), Some("2026-09"));
+        // 金额与余额不受换号影响
+        assert_eq!(balance_of(&conn, 1), Money::from(-60));
+        assert_eq!(balance_of(&conn, 2), Money::from(60));
+
+        // 删组 B 只删它自己的 2 条记录，不得误删组 A
+        assert_eq!(
+            delete_group(&mut conn, gb, Some("2026-09,2026-10")).unwrap(),
+            2
+        );
+        let rest = list_records(&conn, &RangeQuery::default()).unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].group_id, new_gid);
+        assert_eq!(rest[0].group_name.as_deref(), Some("八月组A"));
+    }
+
+    /// 验证跨月编辑导致组的月份集合**缩小**时不换号（旧组号在其剩余月份内
+    /// 仍然唯一，换号只会造成无意义的抖动）。
+    #[test]
+    fn update_record_cross_month_shrink_should_keep_group_id() {
+        let mut conn = setup();
+        let gid = add_group(
+            &mut conn,
+            "跨月组",
+            &[
+                rec(1, 2, Money::from(10), "2026-08-01T08:00:00"),
+                rec(1, 2, Money::from(5), "2026-09-01T08:00:00"),
+            ],
+        )
+        .unwrap();
+        let list = list_records(&conn, &RangeQuery::default()).unwrap();
+        let sep_id = list
+            .iter()
+            .find(|r| r.traded_at.starts_with("2026-09"))
+            .expect("应有 9 月记录")
+            .id;
+
+        // 9 月记录改回 8 月 → 组只剩 8 月
+        let moved = rec(1, 2, Money::from(5), "2026-08-20T08:00:00");
+        let (_new_id, new_gid) = update_record(&mut conn, "2026-09", sep_id, &moved)
+            .unwrap()
+            .expect("记录存在，应更新成功");
+        assert_eq!(new_gid, gid, "缩减月份不需要换号");
+
+        let list = list_records(&conn, &RangeQuery::default()).unwrap();
+        assert_eq!(list.len(), 2);
+        for r in &list {
+            assert_eq!(r.group_id, gid);
+            assert_eq!(r.group_months.as_deref(), Some("2026-08"));
+        }
+    }
+
+    /// 验证同月编辑改「转出/转入对象」时：旧对象的余额与月度明细被冲销，
+    /// 新对象按新金额入账（不是叠加），旧对象该月无交易后月度明细行被删除。
+    #[test]
+    fn update_record_same_month_should_rebalance_when_counterparty_changes() {
+        let mut conn = setup();
+        // 再建一个人民币对象（币种 id=1），避免换对象时触发跨币种校验
+        let cp =
+            crate::server::db::add_counterparty(&mut conn, "支付宝", 1, Money::from(0)).unwrap();
+        add_group(
+            &mut conn,
+            "测试组",
+            &[rec(1, 2, Money::from(100), "2026-08-10T08:00:00")],
+        )
+        .unwrap();
+        let rid = list_records(&conn, &RangeQuery::default()).unwrap()[0].id;
+
+        let updated = rec(1, cp, Money::from(60), "2026-08-12T09:00:00");
+        let (new_id, _gid) = update_record(&mut conn, "2026-08", rid, &updated)
+            .unwrap()
+            .expect("记录存在，应更新成功");
+        assert_eq!(new_id, rid, "同月编辑不应改变记录 ID");
+
+        // 余额重算：旧转入方归零、新转入方按新金额入账
+        assert_eq!(balance_of(&conn, 1), Money::from(-60));
+        assert_eq!(balance_of(&conn, 2), Money::ZERO, "旧转入方余额应归零");
+        assert_eq!(balance_of(&conn, cp), Money::from(60));
+
+        // 月度明细：旧转入方该月已无交易 → 行被删除；新转入方有转入记录
+        let old_rows = counterparty_monthly::list(
+            &conn,
+            &crate::server::models::CounterpartyMonthlyQuery {
+                counterparty_ids: vec![2],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            old_rows.is_empty(),
+            "旧转入方该月无交易，不应保留月度明细行"
+        );
+        let new_rows = counterparty_monthly::list(
+            &conn,
+            &crate::server::models::CounterpartyMonthlyQuery {
+                counterparty_ids: vec![cp],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(new_rows.len(), 1);
+        assert_eq!(new_rows[0].in_amount, Money::from(60));
+        assert_eq!(new_rows[0].out_amount, Money::ZERO);
+    }
+
+    /// 验证跨月可能跨到**非连续月份**：`group_months` 是逗号分隔的集合，
+    /// 全链路（分配/换号/聚合/删组）都按集合逐月处理，不假设连续。
+    /// 本例组 A 在 8、10 月，记录改到「空洞月份」9 月且该月已有同号组 B，
+    /// 换号逻辑同样成立（只看新月份是否已在组集合内）。
+    #[test]
+    fn update_record_into_gap_month_should_renumber_on_collision() {
+        let mut conn = setup();
+        // 组 A：8、10 月（非连续），两表都空 → gid=1
+        let ga = add_group(
+            &mut conn,
+            "八月十月组A",
+            &[
+                rec(1, 2, Money::from(10), "2026-08-01T08:00:00"),
+                rec(1, 2, Money::from(20), "2026-10-01T08:00:00"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ga, 1);
+        // 组 B：9 月（正是组 A 的空洞月份）→ 9 月表空 → 也分配到 gid=1
+        let gb = add_group(
+            &mut conn,
+            "九月组B",
+            &[rec(1, 2, Money::from(30), "2026-09-01T08:00:00")],
+        )
+        .unwrap();
+        assert_eq!(gb, ga);
+
+        let list = list_records(&conn, &RangeQuery::default()).unwrap();
+        let aug_id = list
+            .iter()
+            .find(|r| r.traded_at.starts_with("2026-08"))
+            .expect("应有 8 月记录")
+            .id;
+
+        // 把组 A 的 8 月记录改到「空洞月份」9 月 → 与组 B 撞号 → 换号
+        let moved = rec(1, 2, Money::from(10), "2026-09-15T08:00:00");
+        let (new_id, new_gid) = update_record(&mut conn, "2026-08", aug_id, &moved)
+            .unwrap()
+            .expect("记录存在，应更新成功");
+        assert_ne!(new_gid, gb, "与 9 月组 B 撞号，组 A 必须换号");
+
+        let list = list_records(&conn, &RangeQuery::default()).unwrap();
+        // 组 B 未被污染（它仍只覆盖 9 月）
+        let b = list.iter().find(|r| r.group_id == gb).expect("组 B 仍在");
+        assert_eq!(b.group_name.as_deref(), Some("九月组B"));
+        assert_eq!(b.group_months.as_deref(), Some("2026-09"));
+
+        // 组 A 现在跨 9、10 月：两行的月份集合都应为 `2026-09,2026-10`
+        let a_rows: Vec<_> = list.iter().filter(|r| r.group_id == new_gid).collect();
+        assert_eq!(a_rows.len(), 2, "组 A 应剩 9 月新行 + 10 月原行");
+        for r in &a_rows {
+            assert_eq!(r.group_name.as_deref(), Some("八月十月组A"));
+            assert_eq!(r.group_months.as_deref(), Some("2026-09,2026-10"));
+        }
+        assert!(a_rows.iter().any(|r| r.id == new_id));
+
+        // 8 月表已无该组记录
+        let aug_table = month_table_name("2026-08");
+        let left: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM `{aug_table}`"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(left, 0);
+
+        // 余额：组 A(10+20) + 组 B(30) 都是对象 1 → 对象 2
+        assert_eq!(balance_of(&conn, 1), Money::from(-60));
+        assert_eq!(balance_of(&conn, 2), Money::from(60));
+    }
+
+    /// 验证跨月到非连续月份且**没有撞号**时沿用旧组号，
+    /// `group_months` 按实际记录重算成不连续的集合（如 `2026-08,2026-11`），
+    /// 并能按该集合整组删除（逐月定位，不要求连续）。
+    #[test]
+    fn update_record_to_non_contiguous_month_should_keep_group_id() {
+        let mut conn = setup();
+        let gid = add_group(
+            &mut conn,
+            "连续两月组",
+            &[
+                rec(1, 2, Money::from(10), "2026-08-01T08:00:00"),
+                rec(1, 2, Money::from(20), "2026-09-01T08:00:00"),
+            ],
+        )
+        .unwrap();
+        let list = list_records(&conn, &RangeQuery::default()).unwrap();
+        let sep_id = list
+            .iter()
+            .find(|r| r.traded_at.starts_with("2026-09"))
+            .expect("应有 9 月记录")
+            .id;
+
+        // 9 月 → 11 月：组的月份集合变成不连续的 {8, 11}
+        let moved = rec(1, 2, Money::from(20), "2026-11-05T08:00:00");
+        let (_new_id, new_gid) = update_record(&mut conn, "2026-09", sep_id, &moved)
+            .unwrap()
+            .expect("记录存在，应更新成功");
+        assert_eq!(new_gid, gid, "没有撞号，沿用旧组号");
+
+        let list = list_records(&conn, &RangeQuery::default()).unwrap();
+        assert_eq!(list.len(), 2);
+        for r in &list {
+            assert_eq!(r.group_id, gid);
+            assert_eq!(
+                r.group_months.as_deref(),
+                Some("2026-08,2026-11"),
+                "月份集合按实际记录重算，允许不连续"
+            );
+        }
+
+        // 按不连续的月份集合删组：8 月与 11 月两张表都要删到
+        assert_eq!(
+            delete_group(&mut conn, gid, Some("2026-08,2026-11")).unwrap(),
+            2
+        );
+        assert!(
+            list_records(&conn, &RangeQuery::default())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// 验证编辑不存在的记录返回 `None`（不报错、不产生副作用）。

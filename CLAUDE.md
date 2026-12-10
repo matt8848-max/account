@@ -172,14 +172,19 @@ pub struct Money { pub value: i128, pub divisor: i128 }
 - 迁移 `2 → 3`：重建月表/交易对象表把金额 `CAST` 为 TEXT，回填真实交易月份到年表。
 - 迁移 `3 → 4`：纯增量列（都有默认值），月表补 `preauth`、`counterparties` 补 `sort_order`。
 - 旧版单表 `counterparty_monthly` 不再兼容：本地调试库直接删除重建（未发布过该结构）。
-- **所有账务修改必须开启事务**：`add_group` / `add_record` / `update_record` / `delete_group` / `delete_record` / `add_counterparty` / `delete_counterparty` / `delete_currency` / `rename_*`。
+- **所有账务修改必须开启事务**：`add_group` / `update_record` / `delete_group` / `delete_record` / `add_counterparty` / `delete_counterparty` / `delete_currency` / `rename_*`。
 - `adjust_counterparty_balance` 必须在事务内调用；失败时月表、余额、月度明细一起回滚。
 - **预授权**（`preauth = 1`）：表示「已预定但尚未完成的交易」。它照常计入余额与月度统计，
   只是额外提供「不含预授权」的余额口径（`month::preauth_delta` 汇总其净影响）。
-- **排序计数**（`counterparties.sort_order`）：`add_group` / `add_record` / `update_record` /
+- **排序计数**（`counterparties.sort_order`）：`add_group` / `update_record` /
   `delete_record` / `delete_group` 每涉及一个交易对象就 +1（**查询不推进**）；
   当 `SUM(sort_order) >= 对象数 × 10`（`db::SORT_ORDER_THRESHOLD_FACTOR`）时全部向下整除 2。
   `list_counterparties` 按 `ORDER BY sort_order DESC, id` 输出，前端直接用该顺序。
+- **组号（`group_id`）**：只在「该组涉及的月表」内唯一，同号可跨不重叠月份复用；
+  分配规则统一由 `month::pick_free_group_id` 实现（`add_group` 新建组、`update_record`
+  跨月撞号后整组换号共用）。改记录时间使组扩展到**组原本没有记录的新月份**、
+  且该月已有同号组时，`update_record` 会整组重分配 `group_id`（只改本组实例所在的
+  旧月份表，目标月里同号的行属于别的组，绝不能动）；月份集合**缩小**时不换号。
 
 ## API
 
@@ -197,10 +202,9 @@ POST /api/close                      关闭服务器（HTTP/2 与 HTTP/3 共用�
 POST /api/currencies                 添加货币
 POST /api/counterparties             添加交易对象
 POST /api/groups                     添加组（含多条记录）
-POST /api/groups/{group_id}/records  往组内添加记录
 POST /api/currencies/rename          重命名货币
 POST /api/counterparties/rename      重命名交易对象
-POST /api/records/update             编辑单条记录（可切换预授权）
+POST /api/records/update             编辑单条记录（可切换预授权；响应含 id / group_id）
 POST /api/currencies/delete          删除货币（须未被引用）
 POST /api/counterparties/delete      删除交易对象（须未被引用）
 POST /api/groups/delete              删除组（按 group_months 定位组实例）
@@ -215,7 +219,8 @@ PUT  /api/counterparties             交易对象列表（按 sort_order 降序�
 PUT  /api/currencies                 货币列表
 ```
 
-`API_VERSION = 3`。
+`API_VERSION = 4`（v4：`/api/records/update` 响应新增 `group_id`；
+并移除客户端从未使用的 `POST /api/groups/{group_id}/records`）。
 
 ## HTTP/2 与 HTTP/3
 
@@ -306,6 +311,6 @@ cargo build --release --bin account_client --features client
 
 ## 版本
 
-- 当前 `0.6.0`；`Cargo.toml`、`Cargo.lock`、README、本文件、更新日志需同步。
+- 当前 `0.7.0`；`Cargo.toml`、`Cargo.lock`、README、本文件、更新日志需同步。
 
 
