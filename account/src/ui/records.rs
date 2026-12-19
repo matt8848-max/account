@@ -191,6 +191,7 @@ impl AccountApp {
     /// 添加一条草稿记录行。
     pub fn add_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let amount = cx.new(|cx| InputState::new(window, cx).placeholder("金额（正数）"));
+        self.subscribe_amount_validation(&amount, window, cx);
         let remark = cx.new(|cx| InputState::new(window, cx).placeholder("备注（≤256）"));
         let traded_at = date::new_datetime_picker(window, cx, Some(date::now_local()));
         self.group_drafts.push(GroupDraftRow {

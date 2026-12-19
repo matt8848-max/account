@@ -129,6 +129,17 @@ impl AccountApp {
                     .child(format!("后端地址默认 {DEFAULT_BASE}")),
             )
             .child(
+                v_flex()
+                    .gap_1()
+                    .items_center()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("如何启动服务器：")
+                    .child("1. 运行 account_server（二合一版本会自动启动内置服务器）")
+                    .child("2. 默认监听 https://127.0.0.2:3000，然后在此点击「连接」")
+                    .child("详细参数见主界面「使用说明 → 服务器」"),
+            )
+            .child(
                 h_flex()
                     .gap_2()
                     .child(connect_button)

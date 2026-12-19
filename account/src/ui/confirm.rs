@@ -111,6 +111,58 @@ pub fn confirm_export(
     });
 }
 
+/// 打开「关闭客户端时是否关闭服务器」确认弹窗。
+///
+/// 提供三个选择：
+/// - 取消：关闭弹窗，继续使用客户端；
+/// - 仅退出客户端：不断开后端服务器，只退出客户端；
+/// - 关闭服务器并退出：发送 `/api/close` 后退出。
+pub fn confirm_close_client(window: &mut Window, cx: &mut App, entity: Entity<AccountApp>) {
+    window.open_dialog(cx, move |dialog, _, _| {
+        let client_entity = entity.clone();
+        let server_entity = entity.clone();
+        dialog
+            .title("退出时关闭服务器？")
+            .content(move |content, _, _| {
+                let cancel =
+                    Button::new("close-client-cancel")
+                        .label("取消")
+                        .on_click(|_, window, cx| {
+                            window.close_dialog(cx);
+                        });
+                let client_only = Button::new("close-client-only")
+                    .label("仅退出客户端")
+                    .on_click({
+                        let client_entity = client_entity.clone();
+                        move |_, window, cx| {
+                            window.close_dialog(cx);
+                            client_entity.update(cx, |this, cx| this.quit_client_only(cx));
+                        }
+                    });
+                let close_server = Button::new("close-client-server")
+                    .danger()
+                    .label("关闭服务器并退出")
+                    .on_click({
+                        let server_entity = server_entity.clone();
+                        move |_, window, cx| {
+                            window.close_dialog(cx);
+                            server_entity.update(cx, |this, cx| this.close_server_and_quit(cx));
+                        }
+                    });
+                content
+                    .child("关闭客户端后，后端服务器是否也一并关闭？")
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(cancel)
+                            .child(client_only)
+                            .child(close_server),
+                    )
+            })
+    });
+}
+
 /// 打开确认弹窗；`title` 为静态标题，`message` 为详情文本。
 pub fn confirm(
     window: &mut Window,

@@ -25,6 +25,44 @@ pub enum Page {
     Records,
     Master,
     Stats,
+    HowTo,
+}
+
+/// 使用说明页的四个分页
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HowToPage {
+    #[default]
+    Intro,
+    Server,
+    Client,
+    Combined,
+}
+
+impl HowToPage {
+    /// 所有分页（按顶部按钮顺序）。
+    pub fn all() -> [Self; 4] {
+        [Self::Intro, Self::Server, Self::Client, Self::Combined]
+    }
+
+    /// 顶部按钮显示文本。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Intro => "介绍",
+            Self::Server => "服务器",
+            Self::Client => "客户端",
+            Self::Combined => "二合一版本特色",
+        }
+    }
+
+    /// 对应 `assets/howtouse/` 下的 Markdown 文件路径。
+    pub fn asset_path(self) -> &'static str {
+        match self {
+            Self::Intro => "howtouse/软件介绍.md",
+            Self::Server => "howtouse/服务端启动.md",
+            Self::Client => "howtouse/客户端使用.md",
+            Self::Combined => "howtouse/二合一版本特色.md",
+        }
+    }
 }
 
 /// 交易对象选择目标（筛选 / 草稿转出 / 草稿转入 / 记录编辑）
@@ -274,6 +312,29 @@ pub fn shift_month(month: &str, delta: i32) -> Option<String> {
 
 /// 连续月份列表的上限（100 年），防止非法输入导致无限循环。
 const MAX_MONTH_SPAN: usize = 1200;
+
+/// 交易金额输入失去焦点时是否可保留。
+///
+/// - 空字符串 / 纯空白：允许保留（可先留空，保存时再提示）
+/// - 非空：必须能按 [`Money::from_string`] 解析且数值 `> 0`
+///
+/// 非法输入（非数字、0、负数、溢出）返回 `false`，由调用方清空输入框。
+pub fn is_acceptable_amount_input(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    matches!(Money::from_string(trimmed), Ok(m) if m.value > 0)
+}
+
+/// 统计页默认「近一年」月份范围：当前月往前 11 个月 ~ 当前月（含本月共 12 个月）。
+///
+/// 输入必须是 `YYYY-MM`；格式非法返回 `None`。
+pub fn recent_year_range(current_month: &str) -> Option<(String, String)> {
+    let to = shift_month(current_month, 0)?;
+    let from = shift_month(&to, -11)?;
+    Some((from, to))
+}
 
 /// 生成 `from..=to` 的连续月份列表（含两端）。
 ///
@@ -697,5 +758,63 @@ mod tests {
         assert_eq!(t.describe(), "导出 4/4");
         // 总数为 0 时不出现除零
         assert_eq!(TaskProgress::new("未知", 0).percent(), 0);
+    }
+
+    /// 验证金额输入校验：空值允许；正数合法；0、负数、非法格式拒绝。
+    #[test]
+    fn amount_input_validation_should_cover_boundaries() {
+        for ok in ["", "   ", "1", "0.01", "12.34", " 99.5 "] {
+            assert!(is_acceptable_amount_input(ok), "应判为合法: {ok:?}");
+        }
+        for bad in ["abc", "0", "0.00", "-1", "-0.01", "1.2.3"] {
+            assert!(!is_acceptable_amount_input(bad), "应判为非法: {bad:?}");
+        }
+        // 不相等断言：零与最小正数不能得到相同判定
+        assert_ne!(
+            is_acceptable_amount_input("0"),
+            is_acceptable_amount_input("0.01")
+        );
+    }
+
+    /// 验证统计默认近一年范围：含当前月共 12 个月，跨年正确。
+    #[test]
+    fn recent_year_range_should_cover_12_months() {
+        assert_eq!(
+            recent_year_range("2026-12"),
+            Some(("2026-01".to_string(), "2026-12".to_string()))
+        );
+        assert_eq!(
+            recent_year_range("2026-01"),
+            Some(("2025-02".to_string(), "2026-01".to_string()))
+        );
+        assert_eq!(recent_year_range("bad"), None);
+        // 不相等断言：不是 13 个月（不能从 2025-12 开始）
+        assert_ne!(
+            recent_year_range("2026-12"),
+            Some(("2025-12".to_string(), "2026-12".to_string()))
+        );
+    }
+
+    /// 验证使用说明分页：四个页签标签与资源路径均唯一且非空。
+    #[test]
+    fn howto_pages_should_have_distinct_labels_and_paths() {
+        let pages = HowToPage::all();
+        assert_eq!(pages.len(), 4);
+        assert_eq!(HowToPage::default(), HowToPage::Intro);
+        let labels: Vec<&str> = pages.iter().map(|p| p.label()).collect();
+        let paths: Vec<&str> = pages.iter().map(|p| p.asset_path()).collect();
+        assert_eq!(labels.len(), 4);
+        assert!(labels.iter().all(|l| !l.is_empty()));
+        assert!(
+            paths
+                .iter()
+                .all(|p| p.starts_with("howtouse/") && p.ends_with(".md"))
+        );
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert_ne!(labels[i], labels[j]);
+                assert_ne!(paths[i], paths[j]);
+            }
+        }
     }
 }

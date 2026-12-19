@@ -230,6 +230,107 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  # 二合一版本：单 exe（主线程客户端 + 后台线程内置服务器，默认参数、隐藏终端）
+  combined:
+    name: 二合一版本 ${{ matrix.asset }}
+    needs: meta
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, asset: windows-x64 }
+          - { os: ubuntu-latest, asset: linux-x64 }
+    env:
+      RUSTFLAGS: "--cfg reqwest_unstable"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: 安装 Linux 构建依赖（GPUI）
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config gcc g++ clang \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev libssl-dev libzstd-dev \
+            libwebkit2gtk-4.1-dev libasound2-dev \
+            vulkan-validationlayers libvulkan1
+          pkg-config --modversion fontconfig
+          pkg-config --modversion xkbcommon
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: account
+
+      - name: 构建二合一版本（release）
+        working-directory: account
+        run: cargo build --release --bin account_combined --features client
+
+      - name: 归档二合一产物（单文件）
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="account_combined-${{ matrix.asset }}"
+          mkdir -p dist stage
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp account/target/release/account_combined.exe stage/
+            powershell -Command "Compress-Archive -Path 'stage/*' -DestinationPath 'dist/$name.zip' -Force"
+          else
+            cp account/target/release/account_combined stage/
+            tar -czf "dist/$name.tar.gz" -C stage .
+          fi
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: combined-${{ matrix.asset }}
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true
+
+  # 二合一版本 macOS（可选作业）
+  combined_macos:
+    name: 二合一版本 macos-arm64（可选）
+    needs: meta
+    runs-on: macos-latest
+    continue-on-error: true
+    env:
+      RUSTFLAGS: "--cfg reqwest_unstable"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: account
+
+      - name: 构建二合一版本（release）
+        working-directory: account
+        run: cargo build --release --bin account_combined --features client --target aarch64-apple-darwin
+
+      - name: 归档二合一产物（单文件）
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist stage
+          cp account/target/aarch64-apple-darwin/release/account_combined stage/
+          tar -czf "dist/account_combined-macos-arm64.tar.gz" -C stage .
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: combined-macos-arm64
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true
+
   # macOS 桌面客户端（可选作业）
   desktop_macos:
     name: 桌面客户端 macos-arm64（可选）
@@ -271,8 +372,8 @@ jobs:
 
   release:
     name: 发布 Release（tag = Cargo 版本号）
-    needs: [meta, server, desktop, server_macos, desktop_macos]
-    if: ${{ !cancelled() && needs.meta.outputs.tag_exists == 'false' && needs.server.result == 'success' && needs.desktop.result == 'success' }}
+    needs: [meta, server, desktop, combined, server_macos, desktop_macos, combined_macos]
+    if: ${{ !cancelled() && needs.meta.outputs.tag_exists == 'false' && needs.server.result == 'success' && needs.desktop.result == 'success' && needs.combined.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8

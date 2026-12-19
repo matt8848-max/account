@@ -10,6 +10,8 @@
 //! - [`auth`]    — 单客户端令牌（仅 native；只与持正确令牌的客户端通信）
 //! - [`api`]     — HTTP API（仅 native；PUT=读，POST=其余）
 //! - [`db`]      — SQLite 数据访问层（仅 native；按月分表 + 对象月度明细）
+//! - [`backup`]  — 数据库自动备份与空闲页回收（仅 native）
+//! - [`launch`]  — 服务器启动逻辑（仅 native；CLI / 默认配置 / HTTP/2 与 HTTP/3）
 //!
 //! “前后端共用的代码默认放在后端”是项目的约定：客户端（`ui`）直接
 //! `use crate::server::{Money, models::*, export::*}`，避免同一份逻辑维护两遍。
@@ -23,7 +25,11 @@ pub mod api;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod auth;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod backup;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod db;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod launch;
 
 // 常用类型在父模块直接导出，子模块与客户端都从 `crate::server` 导入。
 pub use models::*;

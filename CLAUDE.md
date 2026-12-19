@@ -17,11 +17,11 @@
 |---|---|---|
 | 后端 | Rust + axum 0.8 | HTTP/2（axum-server TLS）或 HTTP/3（quinn + h3 + h3-axum） |
 | 数据库 | SQLite + rusqlite (bundled) | 同步轻量库；按月分表 + 对象月度明细 |
-| 前端 | GPUI + gpui-kit 0.12 | 原生桌面渲染（Windows / Linux / macOS） |
+| 前端 | GPUI + gpui-kit 1.0 | 原生桌面渲染（Windows / Linux / macOS） |
 | 日志 | log + env_logger | 前后端均有日志 |
 
 > 0.5.0 起**移除 Dioxus 与 WebAssembly**：只保留 GPUI 桌面客户端。
-> gpui-kit 使用 0.12（依赖 gpui-component 0.12 / gpui-pre 0.3.15）；新版的 `DatePicker`
+> gpui-kit 使用 1.0（依赖 gpui-component 1.0 / 官方 GPUI 0.3.0）；`DatePicker`
 > 使用 `jiff` 时间类型，`ui/date.rs` 负责 chrono ↔ jiff 转换。API 有疑问时查
 > `cargo doc -p gpui-kit` 或源码。
 
@@ -42,9 +42,11 @@
     ├── assets/             ← 全部图片资产（icon.ico / icon-256.png 等）
     ├── build.rs            ← Windows：把 assets/icon.ico 编入 exe（资源 ID=1）
     ├── certs/              ← 运行期自签名证书（gitignore）
+    ├── assets/howtouse/   ← 使用说明页 Markdown（介绍/服务器/客户端/二合一特色）
     ├── bin/
     │   ├── account_server.rs
-    │   └── account_client.rs
+    │   ├── account_client.rs
+    │   └── account_combined.rs ← 二合一单 exe（主线程客户端 + 后台线程服务器）
     └── src/
         ├── lib.rs          ← 只注册 server / ui
         ├── server.rs       ← 后端父模块（只注册/导出）
@@ -54,15 +56,18 @@
         │   ├── export.rs
         │   ├── auth.rs       ← 单客户端令牌（申请/校验/滑动续期）
         │   ├── api.rs
+        │   ├── backup.rs     ← 自动备份、数量裁剪、45 天空闲页回收
+        │   ├── launch.rs     ← 服务器启动逻辑（CLI / 默认配置 / HTTP2&3）
         │   └── db.rs + db/month.rs + db/counterparty_monthly.rs
         └── ui.rs + ui/
             ├── app.rs / main_layout.rs / app_state.rs
             ├── date.rs        ← DatePicker 日期/月份选择封装（chrono ↔ jiff）
             ├── assets.rs      ← 项目 assets + gpui-kit 资产源、窗口图标
+            ├── launch.rs      ← 桌面端启动逻辑（account_client / account_combined 共用）
             ├── http.rs        ← HTTP/2 与 HTTP/3 传输层、连接会话
             ├── auth.rs        ← 客户端令牌层（申请/缓存/失效重试）
             ├── confirm.rs
-            ├── connect.rs / records.rs / master.rs / stats_page.rs
+            ├── connect.rs / howto.rs / records.rs / master.rs / stats_page.rs
             ├── record_edit.rs ← 单条记录行内编辑（含预授权开关）
             ├── sankey.rs      ← 桑基图/流向图（纯 div，无第三方绘图库）
             └── export.rs / status_bar.rs / update.rs
@@ -86,9 +91,17 @@
 - 主界面每 5 分钟自动探测存活；底部状态栏显示存活/失联，点击展开详情
 - 界面提示统一写入 `AccountApp.toast`，底部状态栏显示，3 秒后消失
 - 连接页「连接」兼任进入/返回；地址或协议变化时先断开再重连（令牌缓存与地址绑定）
-- 桌面端关闭窗口时通过 `window.on_window_should_close` 读取会话中的地址与协议，
-  在独立线程发 `POST /api/close`（带令牌，1.5s 超时），随后 `cx.quit()` 并返回 `false`，
-  由 GPUI 退出流程统一释放窗口（避免 Windows 重复 DestroyWindow 的无效句柄日志）
+- 桌面端关闭窗口时通过 `window.on_window_should_close` 处理：
+  - 未连接：直接 `cx.quit()`；
+  - 普通分离版已连接：弹出确认框（取消 / 仅退出客户端 / 关闭服务器并退出），选择关闭服务器才发
+    `POST /api/close`（带令牌，1.5s 超时）；
+  - 二合一版本：不询问，默认发 `POST /api/close` 并退出；
+  - 随后 `cx.quit()` 并返回 `false`，由 GPUI 退出流程统一释放窗口（避免 Windows 重复 DestroyWindow 的无效句柄日志）
+- **二合一版本 `account_combined`**：单 exe，主线程运行 GPUI 客户端，后台线程创建 Tokio 运行时并调用
+  `server::launch::run_default_blocking()`（绕过 CLI，使用全部默认参数：`127.0.0.2:3000`、HTTP/2、
+  默认自动备份 10 份）；Windows 下用 `windows_subsystem = "windows"` 隐藏终端；客户端退出即进程结束
+- **服务器启动逻辑**集中在 `server/launch.rs`：`account_server` 用 CLI 参数，二合一用 `Cli::default()`；
+  打开数据库前自动备份，打开后按 45 天标识决定是否 `VACUUM` 回收空闲页
 - HTTP 请求统一在 `ui/http.rs`（传输）与 `ui/auth.rs`（令牌层）中通过专用 Tokio
   运行时执行，只从 `cx.background_spawn` 调用
 
@@ -107,11 +120,16 @@
   统计月份选 `%Y-%m`），不要退回纯文本输入。
 - 交易对象选择使用 `records.rs` 的弹出窗口（输入框 + 过滤列表 + 滚动），
   交易对象多时也能快速定位；草稿行两侧都选中后自动校验货币一致性。
+- 交易记录页金额输入框监听 `InputEvent::Blur`：空值/合法正数保留，非法（非数字/0/负数）清空
+  （`app_state::is_acceptable_amount_input`）。
+- 数据统计页默认查询月份为近一年（当前月往前 11 个月 ~ 当前月，`app_state::recent_year_range`）。
+- 使用说明页 `ui/howto.rs`：顶部四个分页按钮，读取 `assets/howtouse/*.md` 并用
+  `TextView::markdown` 渲染；连接页提供简短的服务器启动说明。
 - 列表内所有按钮/元素 ID 必须全局唯一（例如 `del-grp-{gid}-{record_id}`），
   否则 debug 构建会因 `Duplicate a11y node id` panic。
 - 带 `.id(...)` 的可聚焦/滚动容器同时设置 `.role(...)`（如 `Role::Region` / `Role::List`），
   否则辅助技术会提示“有 id 但没有 role”。
-- gpui-kit 0.10 的 `Input` 外框固定 `Presentational` + `track_focus`，会在输入框获得焦点时
+- gpui-kit 的 `Input` 外框固定 `Presentational` + `track_focus`，会在输入框获得焦点时
   打印一条 info 级 a11y 误报；客户端启动时用
   `filter_module("gpui::window::a11y", LevelFilter::Warn)` 过滤该条 info（warn/error 仍保留）。
 - 图标资产：
@@ -172,6 +190,10 @@ pub struct Money { pub value: i128, pub divisor: i128 }
 - 迁移 `2 → 3`：重建月表/交易对象表把金额 `CAST` 为 TEXT，回填真实交易月份到年表。
 - 迁移 `3 → 4`：纯增量列（都有默认值），月表补 `preauth`、`counterparties` 补 `sort_order`。
 - 旧版单表 `counterparty_monthly` 不再兼容：本地调试库直接删除重建（未发布过该结构）。
+- **自动备份与空闲页回收**（`server/backup.rs`）：数据库同目录 `__BACKUP/` 保存在线备份快照
+  `{db_stem}_{YYYYMMDD_HHMMSS_mmm}.db`，默认最多 10 份（`--backup-count` 调整，至少 1）；
+  启动时在打开数据库前备份一次；若 `__BACKUP/vacuum.marker` 不存在或距记录时间超过 45 天，
+  先备份再 `VACUUM` 并更新标识。
 - **所有账务修改必须开启事务**：`add_group` / `update_record` / `delete_group` / `delete_record` / `add_counterparty` / `delete_counterparty` / `delete_currency` / `rename_*`。
 - `adjust_counterparty_balance` 必须在事务内调用；失败时月表、余额、月度明细一起回滚。
 - **预授权**（`preauth = 1`）：表示「已预定但尚未完成的交易」。它照常计入余额与月度统计，
@@ -294,9 +316,12 @@ cargo fmt
 
 cargo run --bin account_server
 cargo run --bin account_server -- --http-version 3
+cargo run --bin account_server -- --backup-count 5
 cargo run --bin account_client --features client
+cargo run --bin account_combined --features client
 
 cargo build --release --bin account_client --features client
+cargo build --release --bin account_combined --features client
 ```
 
 ## CI（`.github/workflows/release.yml`）
@@ -304,6 +329,7 @@ cargo build --release --bin account_client --features client
 - push `main` 自动构建；tag 取 `account/Cargo.toml` 的 `version`（已存在则只构建不发版）。
 - 计算端：Windows x64、Linux x64（musl 静态）、macOS arm64（可选）。
 - 桌面客户端：Windows x64、Linux x64、macOS arm64（可选）；Linux 安装 GPUI 所需 Wayland/X11/fontconfig/Vulkan 依赖。
+- 二合一版本：Windows x64、Linux x64、macOS arm64（可选），只打包单个 exe。
 - 所有作业设置 `RUSTFLAGS=--cfg reqwest_unstable`（Linux 计算端同时带 `-C target-feature=+crt-static`）。
 - 不再安装 dioxus-cli、不再构建 WebAssembly。
 - `Cargo.toml` 的 `description` 必须为 ASCII（打包器 code page 限制）。
@@ -311,6 +337,6 @@ cargo build --release --bin account_client --features client
 
 ## 版本
 
-- 当前 `0.7.0`；`Cargo.toml`、`Cargo.lock`、README、本文件、更新日志需同步。
+- 当前 `0.7.1`；`Cargo.toml`、`Cargo.lock`、README、本文件、更新日志需同步。
 
 
