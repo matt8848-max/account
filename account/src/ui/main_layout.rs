@@ -56,6 +56,7 @@ impl AccountApp {
                 .child(nav("nav-records", "🧾 交易记录", Page::Records))
                 .child(nav("nav-master", "🏷 对象/货币", Page::Master))
                 .child(nav("nav-stats", "📊 数据统计", Page::Stats))
+                .child(nav("nav-howto", "📖 使用说明", Page::HowTo))
                 .child(
                     div().mt_auto().child(
                         Button::new("back-connect")
@@ -76,6 +77,7 @@ impl AccountApp {
             Page::Records => self.records_page(window, cx).into_any_element(),
             Page::Master => self.master_page(window, cx).into_any_element(),
             Page::Stats => self.stats_page(window, cx).into_any_element(),
+            Page::HowTo => self.howto_page(window, cx).into_any_element(),
         };
 
         // 自建双向滚动容器：

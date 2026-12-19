@@ -6,7 +6,7 @@
 - **客户端-服务器（C/S）架构**：计算端（`account_server`）负责存储与统计，客户端（`account_client`）负责展示
 - **桌面客户端使用 GPUI + GPUI Kit**：原生渲染，不再依赖 WebView / 浏览器内核
 
-当前版本 **0.7.0**，开源协议 **MIT**。
+当前版本 **0.7.1**，开源协议 **MIT**。
 
 ## 支持平台
 
@@ -31,6 +31,7 @@
 - 转出与转入都选中后自动校验货币：一致自动填入，不一致提示并清空转入方
 - 「复制上一行」可快速复用上一行的转出/转入/货币类型/日期
 - 记录排序切换（从新到旧 / 从旧到新）；每条记录显示所属组名
+- 金额输入框失去焦点时自动校验：非法输入（非数字、0、负数）清空，合法输入保留
 - **编辑单条记录**：点「✎ 编辑」把该行切换为编辑控件（转出/转入、金额、货币、时间、备注、预授权）；
   同月原地更新，跨月自动迁移月表（组归属不变）
 - **预授权记录**：标记「已预定但尚未完成」的交易，记录行以暖色底 +「预授权」标签区分
@@ -45,6 +46,7 @@
 - 禁止跨币种交易；被引用的货币与交易对象不可删除
 
 ### 数据统计
+- 默认查询范围为**近一年**（当前月往前 11 个月 ~ 当前月，共 12 个月）
 - 选择多个交易对象与月份区间，查看每个对象的逐月收入、支出
 - 横向卡片内为表格：月份、收入、收入环比、收入同比、支出、支出环比、支出同比、结算余额（斑马纹）
 - 所选范围内没有交易的月份记为 0；环比/同比只在基准月份早于账号开始记账月份时留空，基准值为 0 时显示 N.A.
@@ -65,6 +67,15 @@
 
 每个交易对象各自生成一个 sheet：标题行合并 A~I、表头自动筛选并冻结前两行、流水按交易时间排序；金额列由原始分子/分母计算。卡片与流向 sheet 同样保留原始分子/分母。
 
+### 使用说明页
+- 侧栏「📖 使用说明」页顶部有四个分页按钮：介绍 / 服务器 / 客户端 / 二合一版本特色
+- 内容读取 `account/assets/howtouse/*.md` 并以 Markdown 渲染
+
+### 二合一版本
+- 单个 exe（`account_combined`），主线程运行客户端、后台线程运行内置服务器（默认参数）
+- Windows 下隐藏终端；关闭客户端默认连带关闭服务器
+- 不需要单独启动服务端，打开后使用默认地址 `https://127.0.0.2:3000` 连接即可
+
 ### 版本更新提醒
 客户端**启动时检测一次** GitHub 最新发布版本，结果显示在底部状态栏：
 
@@ -78,13 +89,14 @@
 - **提示信息与进度**：操作结果、导出进度都在这里显示
 
 ### 连接页与后端开关
-- 连接页为五行布局：标题 / 地址 + HTTP 版本 / 默认地址提示 / 连接·断开·关闭服务器 / 信息提示
+- 连接页为五行布局：标题 / 地址 + HTTP 版本 / 默认地址提示 / 如何启动服务器简短说明 / 连接·断开·关闭服务器 / 信息提示
 - **单客户端令牌**：计算端只保留一个令牌，只与持正确令牌的客户端通信；已有客户端连接时，
   第二个客户端会提示「已有其他客户端连接」。令牌 5.5 分钟失效、每次访问自动续期；
   失效且无法恢复时客户端自动返回连接页
 - **HTTP 版本可选**：`HTTP/2`（服务端默认）或 `HTTP/3`（服务端以 `--http-version 3` 启动）
 - 「连接」兼任进入/返回主页面；「断开」只断开网络；「关闭服务器」需二次确认
-- 桌面端关闭窗口时会联动关闭后端（若仍处于连接状态）
+- 桌面端关闭窗口时若仍处于连接状态，会弹窗询问是否关闭后端服务器；选择「关闭服务器并退出」则发送关闭指令
+- 二合一版本关闭客户端时默认直接关闭内置服务器并退出（不弹询问）
 
 ## 快速开始
 
@@ -93,8 +105,9 @@
 1. 在 [Releases](https://github.com/matt8848-max/account/releases) 下载：
    - `account_server-<平台>.zip` / `.tar.gz`：计算端（Linux 版为静态二进制）
    - `account_client-<平台>.zip` / `.tar.gz`：桌面客户端
-2. 先启动计算端 `account_server`（首次运行会在同目录创建 `account.db` 与自签名证书 `certs/`）
-3. 再启动客户端 `account_client`，输入后端地址 `https://127.0.0.2:3000` 并点击「连接」
+   - `account_combined-<平台>.zip` / `.tar.gz`：二合一版本（单 exe，内置服务器，隐藏终端）
+2. 分离版：先启动计算端 `account_server`（首次运行会在同目录创建 `account.db` 与自签名证书 `certs/`），再启动客户端 `account_client`，输入后端地址 `https://127.0.0.2:3000` 并点击「连接」
+3. 二合一版：直接启动 `account_combined`，它会同时以内置线程启动服务器，点击「连接」即可
 
 **HTTP/3 示例**：
 
@@ -131,6 +144,9 @@ cargo run --bin account_server -- --help
 
 # 桌面客户端（开发运行，需要 client 特性）
 cargo run --bin account_client --features client
+
+# 二合一版本（单 exe，主线程客户端 + 后台线程服务器，隐藏终端）
+cargo run --bin account_combined --features client
 ```
 
 ## 使用说明
@@ -150,13 +166,14 @@ cargo run --bin account_client --features client
 - **金额精度**：`i128 / i128` 定点数，禁止浮点；数据库以 TEXT 保存分子/分母
 - **传输安全**：HTTPS；HTTP/2（TCP）或 HTTP/3（QUIC）由启动参数选择；首次启动自动生成自签名证书
 - 桌面客户端与后端之间跳过自签证书校验（本地自用场景）
-- **建议定期备份** `account.db`；备份前先停止 account_server
+- **自动备份**：后端启动时会在数据库同目录的 `__BACKUP/` 中备份一次数据库，默认最多保留 10 份（`--backup-count <数量>` 可调整，超出时删除最旧备份）
+- **空闲页回收**：若 `__BACKUP/vacuum.marker` 缺失或距上次记录超过 45 天，会在备份后执行 `VACUUM` 回收空闲页并更新标识
 
 ## 版本与发布（CI）
 
 - 推送到 `main` 分支触发 `.github/workflows/release.yml`
 - 版本号取自 `account/Cargo.toml`，工作流自动以其作为 tag 创建 Release（tag 已存在则只构建不发版）
-- 产物：计算端（Windows / **Linux 静态 musl** / macOS arm64 可选）、桌面客户端（Windows / Linux / macOS arm64 可选）
+- 产物：计算端（Windows / **Linux 静态 musl** / macOS arm64 可选）、桌面客户端（Windows / Linux / macOS arm64 可选）、二合一版本（Windows / Linux / macOS arm64 可选，单 exe）
 - 不再构建 WebAssembly 产物；CI 不再安装 dioxus-cli
 
 ## 开发与测试
@@ -168,14 +185,16 @@ cargo clippy --all-targets --features client
 cargo fmt
 ```
 
-代码结构（单包双 bin）：
+代码结构（单包三 bin）：
 
 ```text
 account/
-├── bin/account_server.rs   # 计算端（TLS HTTP/2 或 QUIC HTTP/3 + API + CLI）
+├── bin/account_server.rs   # 计算端启动器（调用 server::launch，CLI 参数）
 ├── bin/account_client.rs   # GPUI 桌面客户端启动器
+├── bin/account_combined.rs # 二合一版本启动器（单 exe，后台线程内置服务器，默认参数）
 ├── build.rs                # Windows：把 assets/icon.ico 编入 exe 资源（ID=1）
 ├── assets/                 # 全部图片资产（窗口/安装包图标）
+│   └── howtouse/           # 使用说明页 Markdown 文本
 └── src/
     ├── lib.rs              # 只注册 server / ui
     ├── server.rs           # 后端父模块（只注册/导出）
@@ -184,6 +203,9 @@ account/
     │   ├── models.rs       # 数据模型（含对象月度明细）
     │   ├── export.rs       # xlsx 纯逻辑
     │   ├── api.rs          # 路由、AppState、Shutdown
+    │   ├── auth.rs         # 单客户端令牌
+    │   ├── backup.rs       # 自动备份、数量裁剪、45 天空闲页回收
+    │   ├── launch.rs       # 服务器启动逻辑（CLI / 默认配置 / HTTP2&3）
     │   └── db.rs + db/     # schema/迁移、月表、counterparty_monthly_YYYY
     └── ui.rs + ui/         # GPUI 客户端（父模块只注册/导出）
         ├── app.rs          # 根视图 AccountApp
@@ -191,7 +213,8 @@ account/
         ├── date.rs         # DatePicker 日期/月份选择封装
         ├── assets.rs       # 项目 assets + gpui-kit 资产源、窗口图标
         ├── http.rs         # HTTP/2 与 HTTP/3、连接会话
-        ├── connect.rs / records.rs / master.rs / stats_page.rs
+        ├── launch.rs       # 桌面端启动逻辑（client / combined 共用）
+        ├── connect.rs / howto.rs / records.rs / master.rs / stats_page.rs
         ├── sankey.rs       # 桑基图/流向图（纯 div 绘制）
         ├── export.rs / status_bar.rs / update.rs / confirm.rs
         └── main_layout.rs

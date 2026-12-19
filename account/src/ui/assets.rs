@@ -42,6 +42,16 @@ impl gpui_kit::AssetSource for Assets {
     }
 }
 
+/// 读取项目 `assets/` 中嵌入的 UTF-8 文本（如 `howtouse/*.md`）。
+///
+/// 文件不存在或不是合法 UTF-8 时返回 `None`。
+pub(crate) fn embedded_text(path: &str) -> Option<String> {
+    let file = ProjectAssets::get(path)?;
+    std::str::from_utf8(file.data.as_ref())
+        .ok()
+        .map(str::to_string)
+}
+
 /// 窗口图标（Linux/X11 使用；Windows 由 build.rs 编入 exe 资源）。
 pub fn window_icon() -> Option<Arc<image::RgbaImage>> {
     let bytes = include_bytes!("../../assets/icon-256.png");

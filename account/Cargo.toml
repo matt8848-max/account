@@ -1,6 +1,6 @@
 [package]
 name = "account"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 description = "Personal bookkeeping app (axum server + GPUI client)"
 license = "MIT"
@@ -15,6 +15,12 @@ name = "account_client"
 path = "bin/account_client.rs"
 # 客户端依赖 GPUI（仅桌面），需启用 client 特性：
 # cargo run --bin account_client --features client
+required-features = ["client"]
+
+[[bin]]
+name = "account_combined"
+path = "bin/account_combined.rs"
+# 二合一版本：单 exe，主线程客户端 + 后台线程服务器（默认参数）
 required-features = ["client"]
 
 [features]
@@ -41,7 +47,7 @@ axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 env_logger = "0.11.11"
 rcgen = "0.14.9"
 reqwest = { version = "0.13.5", features = ["json", "rustls", "http3"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
 rust_xlsxwriter = { version = "0.105.0", features = ["chrono"] }
 tokio = { version = "1.53.1", features = ["full"] }
 tower-http = { version = "0.7.0", features = ["cors"] }
@@ -68,9 +74,9 @@ rustls = { version = "0.23.48", default-features = false, features = [
 ] }
 rustls-pemfile = "2.2.0"
 
-# 客户端（仅 client 特性）：GPUI Kit 0.12（含组件与默认图标资产）
-gpui-kit = { version = "0.12.0", optional = true }
-# gpui-kit 0.12 的 DatePicker 使用 jiff 时间类型（ui/date.rs 负责 chrono ↔ jiff 转换）
+# 客户端（仅 client 特性）：GPUI Kit 1.0（含组件与默认图标资产）
+gpui-kit = { version = "1.0.0", optional = true }
+# gpui-kit 1.0 的 DatePicker 使用 jiff 时间类型（ui/date.rs 负责 chrono ↔ jiff 转换）
 jiff = { version = "1.0", optional = true }
 # 原生「另存为」对话框（导出 xlsx）
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"], optional = true }
@@ -85,7 +91,7 @@ winresource = "0.1.19"
 
 # 开发期：GPUI 依赖以优化级别编译，避免 debug 运行时过慢。
 # （不影响编译时间，只影响运行流畅度）
-[profile.dev.package.gpui-pre]
+[profile.dev.package.gpui]
 opt-level = 3
 [profile.dev.package.gpui-base]
 opt-level = 3
@@ -95,7 +101,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.gpui-kit-assets]
 opt-level = 3
-[profile.dev.package.gpui-pre-platform]
+[profile.dev.package.gpui_platform]
 opt-level = 3
 [profile.dev.package.taffy]
 opt-level = 3

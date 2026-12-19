@@ -43,6 +43,7 @@ impl AccountApp {
                 .default_value(rec.amount.to_string())
                 .placeholder("金额（正数）")
         });
+        self.subscribe_amount_validation(&amount, window, cx);
         let remark = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(rec.remark.clone().unwrap_or_default())
@@ -50,15 +51,13 @@ impl AccountApp {
         });
         let traded_at =
             date::new_datetime_picker(window, cx, date::from_api_datetime(&rec.traded_at));
-        for input in [&amount, &remark] {
-            self._subscriptions.push(cx.subscribe_in(
-                input,
-                window,
-                |_: &mut Self, _: &Entity<InputState>, _: &InputEvent, _: &mut Window, cx| {
-                    cx.notify();
-                },
-            ));
-        }
+        self._subscriptions.push(cx.subscribe_in(
+            &remark,
+            window,
+            |_: &mut Self, _: &Entity<InputState>, _: &InputEvent, _: &mut Window, cx| {
+                cx.notify();
+            },
+        ));
         self._subscriptions.push(cx.subscribe_in(
             &traded_at,
             window,

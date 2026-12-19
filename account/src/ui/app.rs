@@ -8,8 +8,8 @@
 //! `cx.notify()` 触发重绘。
 
 use super::app_state::{
-    FlowView, ObjectStatView, Page, RecordView, SortOrder, TaskProgress, build_flows, now_str,
-    shift_month,
+    FlowView, HowToPage, ObjectStatView, Page, RecordView, SortOrder, TaskProgress, build_flows,
+    is_acceptable_amount_input, now_str, recent_year_range, shift_month,
 };
 use super::auth;
 use super::confirm::ConfirmAction;
@@ -18,6 +18,7 @@ use super::http::{self, HttpError, HttpVersion};
 use super::update::{self, UpdateState};
 use crate::server::export::month_bounds;
 use crate::server::models::{Counterparty, Currency};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::date_picker::{DatePickerEvent, DatePickerState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{AppContext as _, Context, Entity, IntoElement, Render, Subscription, Window};
@@ -77,6 +78,12 @@ pub struct AccountApp {
     pub(crate) api_version: String,
 
     pub(crate) page: Page,
+    /// 使用说明页当前分页
+    pub(crate) howto_tab: HowToPage,
+    /// 二合一模式：关闭窗口时默认直接关闭服务器并退出（不弹询问）
+    pub(crate) combined: bool,
+    /// 已确认退出，避免窗口关闭回调重复弹窗
+    pub(crate) exiting: bool,
     pub(crate) counterparties: Vec<Counterparty>,
     pub(crate) currencies: Vec<Currency>,
 
@@ -126,8 +133,13 @@ pub struct AccountApp {
 }
 
 impl AccountApp {
-    /// 构造根视图并创建所有输入框实体。
+    /// 构造根视图并创建所有输入框实体（普通分离版客户端）。
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_options(window, cx, false)
+    }
+
+    /// 构造根视图；`combined = true` 表示二合一版本（关闭默认连带关闭服务器）。
+    pub fn new_with_options(window: &mut Window, cx: &mut Context<Self>, combined: bool) -> Self {
         let address = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(DEFAULT_BASE)
@@ -145,8 +157,22 @@ impl AccountApp {
         let cur_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索货币"));
         let cp_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索交易对象（名称或货币）"));
-        let stats_from = date::new_month_picker(window, cx, None);
-        let stats_to = date::new_month_picker(window, cx, None);
+        // 统计页默认近一年（当前月往前 11 个月 ~ 当前月）
+        let stats_range = recent_year_range(&date::now_month());
+        let stats_from = date::new_month_picker(
+            window,
+            cx,
+            stats_range
+                .as_ref()
+                .and_then(|(from, _)| date::month_start_date(from)),
+        );
+        let stats_to = date::new_month_picker(
+            window,
+            cx,
+            stats_range
+                .as_ref()
+                .and_then(|(_, to)| date::month_start_date(to)),
+        );
         let stats_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索交易对象"));
 
         let mut subscriptions = Vec::new();
@@ -193,6 +219,9 @@ impl AccountApp {
             live_at: "未探测".to_string(),
             api_version: "未知".to_string(),
             page: Page::Records,
+            howto_tab: HowToPage::default(),
+            combined,
+            exiting: false,
             counterparties: Vec::new(),
             currencies: Vec::new(),
             query_from,
@@ -229,26 +258,100 @@ impl AccountApp {
         };
         app.spawn_live_loop(cx);
         app.spawn_update_check(cx);
-        // 关窗前联动关闭后端：在窗口仍有效时执行，最多等待 1.5s。
-        window.on_window_should_close(cx, |_window, _cx| {
-            if let Some((base, version)) = http::session::active() {
-                log::info!("退出前关闭后端服务器: {base}");
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let _ = auth::post(&base, "/api/close", Some(json!({})), version);
-                    let _ = tx.send(());
-                });
-                if rx.recv_timeout(Duration::from_millis(1500)).is_err() {
-                    log::warn!("关闭后端超时，直接退出");
-                }
-                http::session::clear();
+
+        // 关窗处理：
+        // - 未连接：直接退出；
+        // - 二合一模式：默认直接关闭服务器并退出（不询问）；
+        // - 普通分离版：弹出确认框询问是否关闭服务器。
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(entity) = weak.upgrade() else {
+                cx.quit();
+                return false;
+            };
+            let (exiting, connected, combined) = {
+                let app = entity.read(cx);
+                (app.exiting, app.connected, app.combined)
+            };
+            if exiting {
+                cx.quit();
+                return false;
             }
-            // 不让 DefWindowProc 再销毁一次窗口；由 GPUI 退出流程统一释放，
-            // 避免 Windows 后端在窗口已销毁后重复 DestroyWindow 的无效句柄日志。
-            _cx.quit();
+            if !connected || http::session::active().is_none() {
+                entity.update(cx, |this, _| {
+                    this.exiting = true;
+                });
+                http::session::clear();
+                auth::clear();
+                cx.quit();
+                return false;
+            }
+            if combined {
+                entity.update(cx, |this, _| {
+                    this.exiting = true;
+                });
+                close_server_blocking();
+                http::session::clear();
+                auth::clear();
+                cx.quit();
+                return false;
+            }
+            // 已弹出确认框时重复点关闭不再叠加弹窗
+            if window.has_active_dialog(cx) {
+                return false;
+            }
+            super::confirm::confirm_close_client(window, cx, entity);
+            // 不让 DefWindowProc 再销毁一次窗口；由 GPUI 退出流程统一释放
             false
         });
         app
+    }
+
+    /// 退出前订阅金额输入框失焦校验：非法输入清空，合法保留。
+    pub(crate) fn subscribe_amount_validation(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe_in(
+            input,
+            window,
+            |_this: &mut Self,
+             state: &Entity<InputState>,
+             event: &InputEvent,
+             window: &mut Window,
+             cx: &mut Context<Self>| {
+                if matches!(event, InputEvent::Blur) {
+                    let text = state.read(cx).value().to_string();
+                    if !is_acceptable_amount_input(&text) {
+                        log::debug!("金额输入非法，已清空: {:?}", text.trim());
+                        state.update(cx, |state, cx| {
+                            state.set_value("", window, cx);
+                        });
+                    }
+                }
+                cx.notify();
+            },
+        );
+        self._subscriptions.push(sub);
+    }
+
+    /// 关闭服务器并退出（普通客户端确认框「关闭服务器并退出」）。
+    pub fn close_server_and_quit(&mut self, cx: &mut Context<Self>) {
+        self.exiting = true;
+        close_server_blocking();
+        http::session::clear();
+        auth::clear();
+        cx.quit();
+    }
+
+    /// 仅退出客户端（普通客户端确认框「仅退出客户端」）。
+    pub fn quit_client_only(&mut self, cx: &mut Context<Self>) {
+        self.exiting = true;
+        http::session::clear();
+        auth::clear();
+        cx.quit();
     }
 
     /// 当前地址（输入框值）。
@@ -765,6 +868,24 @@ impl AccountApp {
             .ok();
         })
         .detach();
+    }
+}
+
+/// 退出前同步通知服务器关闭（最多等待 1.5s）。
+///
+/// 关窗确认、二合一默认关闭、连接页关闭服务器共用。
+pub(crate) fn close_server_blocking() {
+    if let Some((base, version)) = http::session::active() {
+        log::info!("退出前关闭后端服务器: {base}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = auth::post(&base, "/api/close", Some(json!({})), version);
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(Duration::from_millis(1500)).is_err() {
+            log::warn!("关闭后端超时，直接退出");
+        }
+        http::session::clear();
     }
 }
 

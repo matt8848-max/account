@@ -4,6 +4,8 @@
 //! - [`app`]          — 根视图 `AccountApp`（状态 + 生命周期 + 页面路由）
 //! - [`main_layout`]  — 200px 侧栏 + 内容区（双向滚动） + 26px 底部状态栏
 //! - [`connect`]      — 连接页（地址 / HTTP 版本 / 连接·断开·关闭服务器）
+//! - [`howto`]        — 使用说明页（四个分页，读取 assets/howtouse Markdown）
+//! - [`launch`]       — 桌面端启动逻辑（account_client / account_combined 共用）
 //! - [`records`]      — 交易记录页（筛选、新建组、删除、排序、编辑、预授权）
 //! - [`record_edit`]  — 单条记录的行内编辑（预授权可切换）
 //! - [`master`]       — 交易对象/货币页（含重命名）
@@ -27,7 +29,9 @@ pub mod confirm;
 pub mod connect;
 pub mod date;
 pub mod export;
+pub mod howto;
 pub mod http;
+pub mod launch;
 pub mod main_layout;
 pub mod master;
 pub mod record_edit;

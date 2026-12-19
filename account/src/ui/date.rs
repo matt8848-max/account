@@ -132,6 +132,14 @@ pub fn now_month() -> String {
     chrono::Local::now().format(MONTH_FORMAT).to_string()
 }
 
+/// `YYYY-MM` 月份 → 该月 1 日的日期；格式非法返回 `None`。
+pub fn month_start_date(month: &str) -> Option<NaiveDate> {
+    let (year, month) = month.trim().split_once('-')?;
+    let year = year.parse::<i32>().ok()?;
+    let month = month.parse::<u32>().ok()?;
+    NaiveDate::from_ymd_opt(year, month, 1)
+}
+
 /// 日期时间 → 后端 ISO 字符串（补秒）。
 pub fn to_api_datetime(dt: NaiveDateTime) -> String {
     dt.format(API_DATETIME_FORMAT).to_string()
@@ -199,5 +207,17 @@ mod tests {
         // 不相等断言：转换不能丢分钟，也不能变成相邻分钟
         assert_ne!(from_jiff(jiff_dt), Some(dt - chrono::Duration::minutes(1)));
         assert_ne!(from_jiff(jiff_dt), Some(dt + chrono::Duration::minutes(1)));
+    }
+
+    /// 验证月份 → 月初日期转换：合法月份得到 1 日，非法月份返回 None。
+    #[test]
+    fn month_start_date_should_parse_month() {
+        let d = month_start_date("2026-12").expect("合法月份");
+        assert_eq!(d, NaiveDate::from_ymd_opt(2026, 12, 1).unwrap());
+        assert_eq!(month_start_date("2026-13"), None);
+        assert_eq!(month_start_date("bad"), None);
+        // 不相等断言：不能取到月末或其他月份
+        assert_ne!(d, NaiveDate::from_ymd_opt(2026, 12, 2).unwrap());
+        assert_ne!(d, NaiveDate::from_ymd_opt(2026, 11, 1).unwrap());
     }
 }
